@@ -127,6 +127,42 @@ def normalize_base_url(url: str) -> str:
     return (url or "").strip().rstrip("/").lower()
 
 
+def describe_target_match(
+    model_name: str,
+    provider_name: str,
+    base_url: str,
+    settings: PluginSettings,
+) -> tuple[bool, str]:
+    """Return (matched, reason) for a candidate model/provider pair."""
+    model_lower = (model_name or "").strip().lower()
+    provider_lower = (provider_name or "").strip().lower()
+    norm_url = normalize_base_url(base_url)
+
+    for excl in settings.exclude_models:
+        if excl.lower() in model_lower:
+            return False, f"excluded_model:{excl}"
+    for excl in settings.exclude_providers:
+        if excl.lower() in provider_lower:
+            return False, f"excluded_provider:{excl}"
+
+    if settings.auto_detect:
+        for prefix in settings.model_prefixes:
+            if model_lower.startswith(prefix.lower()):
+                return True, f"prefix:{prefix}"
+
+    for kw in settings.extra_provider_keywords:
+        if kw.lower() in provider_lower:
+            return True, f"provider_keyword:{kw}"
+
+    if norm_url:
+        for prefix in settings.extra_base_urls:
+            norm = normalize_base_url(prefix)
+            if norm and norm_url.startswith(norm):
+                return True, f"base_url:{prefix}"
+
+    return False, "unmatched"
+
+
 def is_target_client(client: Any, settings: PluginSettings) -> bool:
     """Determine whether a KiraAI LLMModelClient targets Magpie Antigravity ACP."""
     if not settings.enabled:
@@ -139,36 +175,10 @@ def is_target_client(client: Any, settings: PluginSettings) -> bool:
     model_name = str(getattr(model, "model_name", "") or "").strip()
     provider_name = str(getattr(model, "provider_name", "") or "").strip()
     provider_cfg = getattr(model, "provider_config", None) or {}
-    base_url = normalize_base_url(
-        provider_cfg.get("base_url", "") if isinstance(provider_cfg, dict) else ""
-    )
+    base_url = provider_cfg.get("base_url", "") if isinstance(provider_cfg, dict) else ""
 
-    model_lower = model_name.lower()
-    provider_lower = provider_name.lower()
-
-    for excl in settings.exclude_models:
-        if excl.lower() in model_lower:
-            return False
-    for excl in settings.exclude_providers:
-        if excl.lower() in provider_lower:
-            return False
-
-    if settings.auto_detect:
-        for prefix in settings.model_prefixes:
-            if model_lower.startswith(prefix.lower()):
-                return True
-
-    for kw in settings.extra_provider_keywords:
-        if kw.lower() in provider_lower:
-            return True
-
-    if base_url:
-        for prefix in settings.extra_base_urls:
-            norm = normalize_base_url(prefix)
-            if norm and base_url.startswith(norm):
-                return True
-
-    return False
+    matched, _ = describe_target_match(model_name, provider_name, base_url, settings)
+    return matched
 
 
 def resolve_target_effort(settings: PluginSettings, is_im: bool) -> str:

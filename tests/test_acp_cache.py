@@ -943,6 +943,253 @@ def test_warm_hit_skips_disk_io_for_historical_images():
     asyncio.run(_run())
 
 
+def test_sidebar_webui_page_assets_and_bindings():
+    """Verify sidebar page declaration, split web assets, SVG icon, and FastAPI mount."""
+    import json
+    from fastapi import FastAPI
+    from core.plugin import registry as plugin_registry
+    from core.plugin.manager import PluginManager
+    from core.plugin.pages import PluginPage, PluginPageSource
+    from webui.plugin_bindings import PluginWebBindings
+
+    manifest = json.loads((PLUGIN_DIR / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == "1.1.0"
+    assert (PLUGIN_DIR / "icon.svg").is_file()
+    svg_text = (PLUGIN_DIR / "icon.svg").read_text(encoding="utf-8")
+    assert "<svg" in svg_text and "currentColor" in svg_text
+    assert "<style" not in svg_text.lower() and "style=" not in svg_text.lower()
+
+    for rel in (
+        "web/index.html",
+        "web/css/style.css",
+        "web/js/api.js",
+        "web/js/render.js",
+        "web/js/app.js",
+    ):
+        assert (PLUGIN_DIR / rel).is_file(), f"missing web asset: {rel}"
+
+    pid = "kira_magpie_acp_cache"
+    comp = plugin_registry._plugin_components.get(pid)
+    assert comp is not None, "plugin components were not registered at import time"
+    assert len(comp.tools) == 0, "plugin must not register any LLM tools"
+    assert len(comp.pages) == 1
+    page_decl = comp.pages[0]
+    assert page_decl["route"] == "/index"
+    assert page_decl["auth"] is True
+    assert page_decl["menu"] is not None
+    assert page_decl["menu"].icon == "icon.svg"
+    assert page_decl["menu"].label["zh"] == "ACP 缓存"
+    assert len(comp.api_routes) == 5
+    assert len(comp.widgets) == 2
+
+    # Verify every Overview widget uses an icon explicitly present in KiraAI's iconMap.ts (never Box fallback!)
+    valid_overview_icons = {"TrendCharts", "Cpu"}
+    widget_icons = {w["icon"] for w in comp.widgets}
+    assert widget_icons == valid_overview_icons, f"unexpected widget icons: {widget_icons}"
+
+    plugin = MagpieACPCachePlugin(SimpleNamespace(event_bus=None), {})
+    page_obj = plugin.page_dashboard()
+    assert isinstance(page_obj, PluginPage)
+    assert page_obj.source == PluginPageSource.FOLDER
+    assert page_obj.source_value == "./web"
+
+    # Verify real PluginManager resolves the SVG sidebar icon path safely
+    pm = PluginManager()
+    icon_path = pm.get_page_menu_icon_path(pid, "/index")
+    assert icon_path is not None and icon_path.name == "icon.svg" and icon_path.is_file()
+
+    # Mount into a real FastAPI app via KiraAI's PluginWebBindings
+    class _FakeMgr:
+        def get_plugin_components(self):
+            return {pid: comp}
+
+        def get_plugin_inst(self, _pid):
+            return plugin
+
+        def get_plugin_module_path(self, _pid):
+            return PLUGIN_DIR
+
+        def is_plugin_enabled(self, _pid):
+            return True
+
+    app = FastAPI()
+    bindings = PluginWebBindings(_FakeMgr(), app)
+    bindings.register_apis(pid)
+    bindings.register_pages(pid)
+
+    route_paths = {getattr(r, "path", "") for r in app.routes}
+    assert "/api/plugin/kira_magpie_acp_cache/avatar" in route_paths
+    assert "/api/plugin/kira_magpie_acp_cache/status" in route_paths
+    assert "/api/plugin/kira_magpie_acp_cache/reset" in route_paths
+    assert "/api/plugin/kira_magpie_acp_cache/breaker/reset" in route_paths
+    assert "/api/plugin/kira_magpie_acp_cache/settings" in route_paths
+    assert "/page/plugin/kira_magpie_acp_cache/index" in route_paths
+
+
+def test_webui_api_endpoints_and_settings_hot_reload():
+    """Verify status, session reset, breaker reset, and section-preserving settings API."""
+    async def _run():
+        plugin_main_mod._RELOAD_HANDOFF = None
+        saved_updates: list[dict] = []
+
+        class _FakePluginMgr:
+            def __init__(self, initial_cfg):
+                self.plugin_configs = {"kira_magpie_acp_cache": copy.deepcopy(initial_cfg)}
+
+            async def update_plugin_config(self, pid, patch_cfg):
+                assert pid == "kira_magpie_acp_cache"
+                saved_updates.append(copy.deepcopy(patch_cfg))
+                cur = self.plugin_configs[pid]
+                for k, v in patch_cfg.items():
+                    cur[k] = copy.deepcopy(v)
+                return copy.deepcopy(cur)
+
+        initial_cfg = {
+            "section_general": {
+                "enabled": True,
+                "auto_detect": True,
+                "model_prefixes": ["agy-cli/", "custom-acp/"],
+            },
+            "section_thinking": {
+                "thinking_effort": "default",
+                "apply_effort_to_non_im": True,
+            },
+            "section_ledger": {
+                "enable_ledger": True,
+                "max_cached_turns": 25,
+                "idle_reset_seconds": 300,
+                "ksm_delta_sync": True,
+                "sync_reply_message_ids": True,
+            },
+            "section_compat": {
+                "fix_anthropic_stream_usage": True,
+                "debug_log": False,
+            },
+        }
+        class _FakeProviderMgr:
+            def get_all_providers(self):
+                return {"p_magpie": SimpleNamespace(), "p_other": SimpleNamespace()}
+
+            def get_provider_info(self, pid):
+                if pid == "p_magpie":
+                    return SimpleNamespace(
+                        provider_name="Local Magpie",
+                        provider_config={"base_url": "http://127.0.0.1:3425"},
+                    )
+                return SimpleNamespace(
+                    provider_name="Cloud API",
+                    provider_config={"base_url": "https://api.example.com"},
+                )
+
+            def get_models(self, pid):
+                if pid == "p_magpie":
+                    return {"llm": {"m1": {"model_name": "agy-cli/gemini-4-hydrogen"}}}
+                return {"llm": {"m2": {"model_name": "gpt-4.1-mini"}}}
+
+        fake_mgr = _FakePluginMgr(initial_cfg)
+        ctx = SimpleNamespace(
+            event_bus=None, plugin_mgr=fake_mgr, provider_mgr=_FakeProviderMgr()
+        )
+        plugin = MagpieACPCachePlugin(ctx, initial_cfg)
+        await plugin.initialize()
+
+        try:
+            # Avatar endpoint serves custom PNG icon
+            avatar_resp = await plugin.api_avatar()
+            assert avatar_resp.media_type == "image/png"
+            assert avatar_resp.body.startswith(b"\x89PNG")
+
+            # Seed one active session and one event
+            key = ("qq:dm:webui_1", "prov_a", "http://127.0.0.1:3425")
+            plan = plugin.ledger.prepare(
+                key=key,
+                sid="qq:dm:webui_1",
+                turn_id="t1",
+                resolved_messages=[
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "hello"},
+                ],
+                settings=plugin.settings,
+            )
+            plugin.ledger.commit(plan, assistant_text="<msg><text>hi</text></msg>")
+            plugin.ledger.record_usage(10000, 8500)
+            plugin.ledger.record_event(
+                sid="qq:dm:webui_1",
+                mode="warm_hit",
+                effort="low",
+                model="agy-cli/gemini-4-hydrogen",
+                wire_msgs=4,
+                input_tokens=10000,
+                cached_tokens=8500,
+                output_tokens=120,
+            )
+
+            status = await plugin.api_status()
+            assert status["version"] == "1.1.0"
+            assert status["summary"]["active_sessions"] == 1
+            assert status["summary"]["avg_cache_hit_rate"] == 85.0
+            assert status["summary"]["usage_cache_read_total"] == 8500
+            assert len(status["sessions"]) == 1
+            assert status["sessions"][0]["sid"] == "qq:dm:webui_1"
+            assert len(status["recent_events"]) == 1
+            assert status["recent_events"][0]["hit_rate"] == 85.0
+            assert len(status["health"]) == 4
+            assert len(status["matched_models"]) == 2
+            assert status["matched_models"][0]["model_name"] == "agy-cli/gemini-4-hydrogen"
+            assert status["matched_models"][0]["matched"] is True
+            assert status["matched_models"][1]["matched"] is False
+            assert "85.0%" in plugin.widget_acp_cache_rate()
+            assert "1 活跃" in plugin.widget_acp_sessions_effort()
+
+            # Trip a breaker and reset it via API
+            plugin.patches._handles[0].breaker.record_failure(RuntimeError("boom"))
+            assert plugin.patches.health()[0]["consecutive_failures"] == 1
+            bad_br = await plugin.api_breaker_reset({"name": "nonexistent"})
+            assert bad_br["ok"] is False
+            ok_br = await plugin.api_breaker_reset({"name": plugin.patches._handles[0].name})
+            assert ok_br["ok"] is True
+            assert plugin.patches.health()[0]["consecutive_failures"] == 0
+
+            # Settings API: switch effort, thresholds, and custom lists without clobbering untouched fields
+            bad_eff = await plugin.api_settings({"thinking_effort": "ultra_mega"})
+            assert bad_eff["ok"] is False
+            ok_set = await plugin.api_settings(
+                {
+                    "thinking_effort": "low",
+                    "max_cached_turns": 40,
+                    "max_ledger_chars": 220000,
+                    "extra_provider_keywords": "magpie-agy, custom-route",
+                    "debug_log": True,
+                }
+            )
+            assert ok_set["ok"] is True and ok_set["persisted"] is True
+            assert ok_set["settings"]["thinking_effort"] == "low"
+            assert ok_set["settings"]["max_cached_turns"] == 40
+            assert ok_set["settings"]["max_ledger_chars"] == 220000
+            assert ok_set["settings"]["extra_provider_keywords"] == ["magpie-agy", "custom-route"]
+            assert ok_set["settings"]["debug_log"] is True
+            # Untouched fields inside both touched and untouched sections survived!
+            assert fake_mgr.plugin_configs["kira_magpie_acp_cache"]["section_general"]["model_prefixes"] == [
+                "agy-cli/",
+                "custom-acp/",
+            ]
+            assert fake_mgr.plugin_configs["kira_magpie_acp_cache"]["section_thinking"]["apply_effort_to_non_im"] is True
+
+            # Reset single session & reset all
+            bad_rst = await plugin.api_reset({})
+            assert bad_rst["ok"] is False
+            rst1 = await plugin.api_reset({"sid": "qq:dm:webui_1"})
+            assert rst1["ok"] is True and rst1["cleared"] == 1
+            assert plugin.ledger.summary()["active_sessions"] == 0
+            rst_all = await plugin.api_reset({"all": True})
+            assert rst_all["ok"] is True and rst_all["scope"] == "all"
+        finally:
+            await plugin.terminate()
+            plugin_main_mod._RELOAD_HANDOFF = None
+
+    asyncio.run(_run())
+
+
 def test_real_plugin_manager_metadata_load():
     from core.plugin.manager import PLUGIN_CONFIG_DIR, PluginManager
 

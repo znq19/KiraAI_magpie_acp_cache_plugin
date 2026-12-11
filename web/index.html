@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Magpie Antigravity ACP Cache — KiraAI</title>
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <!-- Inline SVG icon sprite (zero emoji, zero external CDN) -->
+  <svg class="svg-sprite" aria-hidden="true">
+    <symbol id="ico-orbit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5.2 15.8C2.4 15.6 1.8 13.7 3.7 11.4c1.7-2 5.2-3.9 9.1-4.8 4.4-1 8.1-.5 8.9 1.3.8 1.9-1.9 4.5-6.2 6.2" />
+      <path d="M13.6 2.8 7.8 12.2h4.4l-1.8 9 6-9.6h-4.3l1.5-8.8Z" fill="currentColor" stroke="none" />
+      <circle cx="19.5" cy="5.2" r="1.35" fill="currentColor" stroke="none" />
+    </symbol>
+    <symbol id="ico-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+      <path d="M21 3v5h-5" />
+    </symbol>
+    <symbol id="ico-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="9" y="9" width="13" height="13" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </symbol>
+    <symbol id="ico-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 6h18" />
+      <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+    </symbol>
+    <symbol id="ico-bolt" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
+    </symbol>
+    <symbol id="ico-layers" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <polygon points="12 2 2 7 12 12 22 7 12 2" />
+      <polyline points="2 17 12 22 22 17" />
+      <polyline points="2 12 12 17 22 12" />
+    </symbol>
+    <symbol id="ico-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+    </symbol>
+    <symbol id="ico-sliders" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <line x1="4" y1="21" x2="4" y2="14" />
+      <line x1="4" y1="10" x2="4" y2="3" />
+      <line x1="12" y1="21" x2="12" y2="12" />
+      <line x1="12" y1="8" x2="12" y2="3" />
+      <line x1="20" y1="21" x2="20" y2="16" />
+      <line x1="20" y1="12" x2="20" y2="3" />
+      <line x1="1" y1="14" x2="7" y2="14" />
+      <line x1="9" y1="8" x2="15" y2="8" />
+      <line x1="17" y1="16" x2="23" y2="16" />
+    </symbol>
+    <symbol id="ico-radar" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="9" />
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 12 18.5 5.5" />
+    </symbol>
+    <symbol id="ico-alert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+      <line x1="12" y1="9" x2="12" y2="13" />
+      <line x1="12" y1="17" x2="12.01" y2="17" />
+    </symbol>
+    <symbol id="ico-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="6 9 12 15 18 9" />
+    </symbol>
+  </svg>
+
+  <!-- Subtle Antigravity ambient aurora backdrop -->
+  <div class="ambient" aria-hidden="true">
+    <span class="orb orb-1"></span>
+    <span class="orb orb-2"></span>
+    <span class="orb orb-3"></span>
+    <div class="grid-mesh"></div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Hero Command Header -->
+    <header class="hero card">
+      <div class="hero-left">
+        <div class="avatar-ring">
+          <img id="hero-avatar" class="hero-avatar" alt="Magpie Antigravity ACP Cache" />
+          <span class="avatar-orbit" aria-hidden="true"></span>
+        </div>
+        <div class="hero-copy">
+          <div class="hero-title-row">
+            <h1>Magpie 反重力 ACP 缓存中控台</h1>
+            <span id="version-badge" class="pill pill-accent">v1.1.0</span>
+            <span id="status-pill" class="pill pill-ok">
+              <span class="pulse-dot"></span>
+              <span id="status-pill-text">连接中...</span>
+            </span>
+          </div>
+          <p class="hero-sub">
+            KiraAI × Magpie <code>agy-cli</code> 严格追加会话保活、实时思考档位切换与 KSM 跨会话增量监控
+          </p>
+        </div>
+      </div>
+
+      <div class="hero-actions">
+        <span id="poll-indicator" class="poll-chip">3s 实时同步</span>
+        <button id="btn-refresh" class="btn btn-glass" type="button" title="立即拉取最新状态">
+          <svg class="ico"><use href="#ico-refresh" /></svg>
+          <span>刷新</span>
+        </button>
+        <button id="btn-copy-diag" class="btn btn-glass" type="button" title="复制诊断摘要以便排障">
+          <svg class="ico"><use href="#ico-copy" /></svg>
+          <span>复制诊断</span>
+        </button>
+        <button id="btn-reset-all" class="btn btn-danger" type="button" title="重置所有会话的 ACP 缓存账本">
+          <svg class="ico"><use href="#ico-trash" /></svg>
+          <span>重置全部会话</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Smart Diagnostics Banner (rendered dynamically when actionable alerts exist) -->
+    <section id="diag-banners" class="diag-stack" aria-live="polite"></section>
+
+    <!-- Visual Telemetry Row: Radial Cache Gauge + Sparkline Chart + Metric Stack -->
+    <section class="telemetry-grid" aria-label="核心缓存指标">
+      <article class="card gauge-card">
+        <div class="gauge-wrap">
+          <svg class="gauge-svg" viewBox="0 0 120 120" aria-hidden="true">
+            <defs>
+              <linearGradient id="cacheGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#14b8a6" />
+                <stop offset="55%" stop-color="#06b6d4" />
+                <stop offset="100%" stop-color="#6366f1" />
+              </linearGradient>
+            </defs>
+            <circle class="gauge-track" cx="60" cy="60" r="48" />
+            <circle id="gauge-arc" class="gauge-arc" cx="60" cy="60" r="48" stroke="url(#cacheGrad)" />
+          </svg>
+          <div class="gauge-center">
+            <div id="kpi-cache-rate" class="gauge-val">--</div>
+            <div class="gauge-cap">平均缓存命中</div>
+          </div>
+        </div>
+        <div class="gauge-meta">
+          <div class="gauge-meta-row">
+            <span>最近一轮</span>
+            <strong id="kpi-last-rate" class="mono">--</strong>
+          </div>
+          <div class="gauge-meta-row">
+            <span>累计命中 Token</span>
+            <strong id="kpi-saved-tokens" class="mono">0</strong>
+          </div>
+          <div class="gauge-meta-row">
+            <span>有效统计样本</span>
+            <strong id="kpi-samples" class="mono">0 次</strong>
+          </div>
+        </div>
+      </article>
+
+      <article class="card chart-card">
+        <div class="chart-head">
+          <div>
+            <h2>近期请求缓存趋势</h2>
+            <p class="panel-desc">最近 24 次命中请求（悬停柱条查看精准缓存率与模式）</p>
+          </div>
+          <div class="chart-legend">
+            <span class="leg"><i class="dot dot-warm"></i>热命中</span>
+            <span class="leg"><i class="dot dot-cont"></i>续跑</span>
+            <span class="leg"><i class="dot dot-cold"></i>冷启</span>
+            <span class="leg"><i class="dot dot-err"></i>异常</span>
+          </div>
+        </div>
+        <div id="spark-chart" class="spark-chart">
+          <div class="spark-empty">发送消息后，这里将实时绘制每轮 Prompt Cache 命中柱状图</div>
+        </div>
+      </article>
+
+      <div class="mini-kpi-stack">
+        <article class="card mini-kpi">
+          <div class="mini-kpi-top">
+            <span class="mini-kpi-label">会话保活复用率</span>
+            <span class="mini-ico mini-ico-teal"><svg class="ico"><use href="#ico-orbit" /></svg></span>
+          </div>
+          <div id="kpi-reuse-rate" class="mini-kpi-val">--</div>
+          <div id="kpi-reuse-sub" class="mini-kpi-sub">热命中 0 · 续跑 0 · 冷启 0</div>
+        </article>
+
+        <article class="card mini-kpi">
+          <div class="mini-kpi-top">
+            <span class="mini-kpi-label">活跃保活会话</span>
+            <span class="mini-ico mini-ico-indigo"><svg class="ico"><use href="#ico-layers" /></svg></span>
+          </div>
+          <div id="kpi-sessions" class="mini-kpi-val">0</div>
+          <div id="kpi-sessions-sub" class="mini-kpi-sub">KSM 增量 0 · msg_id 同步 0</div>
+        </article>
+
+        <article class="card mini-kpi">
+          <div class="mini-kpi-top">
+            <span class="mini-kpi-label">思考档位 · 接管健康</span>
+            <span class="mini-ico mini-ico-amber"><svg class="ico"><use href="#ico-bolt" /></svg></span>
+          </div>
+          <div id="kpi-effort" class="mini-kpi-val">default</div>
+          <div id="kpi-effort-sub" class="mini-kpi-sub">传输接管检测中...</div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Effort Deck & Quick Controls -->
+    <section class="card panel">
+      <div class="panel-header">
+        <div class="panel-title-wrap">
+          <span class="sec-ico"><svg class="ico"><use href="#ico-bolt" /></svg></span>
+          <div>
+            <h2>思考档位与热控面板</h2>
+            <p class="panel-desc">所有更改立即持久化并热生效，保留当前已热身的 ACP 活会话与缓存前缀。</p>
+          </div>
+        </div>
+        <label class="master-toggle" title="关闭后所有请求原样透传给 KiraAI 原生客户端">
+          <span>插件总开关</span>
+          <span class="toggle-switch">
+            <input type="checkbox" data-setting="enabled" />
+            <span class="toggle-track"></span>
+          </span>
+        </label>
+      </div>
+
+      <div id="effort-deck" class="effort-deck" role="radiogroup" aria-label="Thinking Effort Presets">
+        <button type="button" class="effort-card" data-effort="default">
+          <div class="ec-top"><strong>default</strong><span class="ec-tag">跟随默认</span></div>
+          <div class="ec-desc">不覆盖 Magpie / 模型原始设定</div>
+          <div class="ec-bars"><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i></i></div>
+        </button>
+        <button type="button" class="effort-card" data-effort="minimal">
+          <div class="ec-top"><strong>minimal</strong><span class="ec-tag">极速回复</span></div>
+          <div class="ec-desc">几乎零思考，高频快节奏闲聊</div>
+          <div class="ec-bars"><i class="on"></i><i></i><i></i><i></i><i></i></div>
+        </button>
+        <button type="button" class="effort-card" data-effort="low">
+          <div class="ec-top"><strong>low</strong><span class="ec-tag ec-rec">日常推荐</span></div>
+          <div class="ec-desc">省 10-15s 思考耗时，兼具灵气</div>
+          <div class="ec-bars"><i class="on"></i><i class="on"></i><i></i><i></i><i></i></div>
+        </button>
+        <button type="button" class="effort-card" data-effort="medium">
+          <div class="ec-top"><strong>medium</strong><span class="ec-tag">速度均衡</span></div>
+          <div class="ec-desc">兼顾多步工具与自然长对话</div>
+          <div class="ec-bars"><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i></i></div>
+        </button>
+        <button type="button" class="effort-card" data-effort="high">
+          <div class="ec-top"><strong>high</strong><span class="ec-tag">深度推理</span></div>
+          <div class="ec-desc">复杂规划、代码与长文分析</div>
+          <div class="ec-bars"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i></div>
+        </button>
+        <button type="button" class="effort-card" data-effort="xhigh">
+          <div class="ec-top"><strong>xhigh</strong><span class="ec-tag">极限深度</span></div>
+          <div class="ec-desc">最高推理预算，响应耗时最长</div>
+          <div class="ec-bars"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></div>
+        </button>
+      </div>
+
+      <div class="switch-grid">
+        <label class="switch-card">
+          <div class="sw-copy">
+            <strong>严格追加会话账本</strong>
+            <small>屏蔽滑动窗口与临时提示词破缓存</small>
+          </div>
+          <span class="toggle-switch">
+            <input type="checkbox" data-setting="enable_ledger" />
+            <span class="toggle-track"></span>
+          </span>
+        </label>
+        <label class="switch-card">
+          <div class="sw-copy">
+            <strong>KSM 跨会话 / 偷看增量同步</strong>
+            <small>跨群新消息以 delta 附末尾保缓存</small>
+          </div>
+          <span class="toggle-switch">
+            <input type="checkbox" data-setting="ksm_delta_sync" />
+            <span class="toggle-track"></span>
+          </span>
+        </label>
+        <label class="switch-card">
+          <div class="sw-copy">
+            <strong>同步回复 message_id</strong>
+            <small>保留撤回/引用能力且不改写历史</small>
+          </div>
+          <span class="toggle-switch">
+            <input type="checkbox" data-setting="sync_reply_message_ids" />
+            <span class="toggle-track"></span>
+          </span>
+        </label>
+        <label class="switch-card">
+          <div class="sw-copy">
+            <strong>修复 Anthropic 流式缓存统计</strong>
+            <small>合并 SSE message_delta 真实缓存读数</small>
+          </div>
+          <span class="toggle-switch">
+            <input type="checkbox" data-setting="fix_anthropic_stream_usage" />
+            <span class="toggle-track"></span>
+          </span>
+        </label>
+        <label class="switch-card">
+          <div class="sw-copy">
+            <strong>后台/子代理同步应用思考档位</strong>
+            <small>关闭时仅作用于主 IM 聊天回合</small>
+          </div>
+          <span class="toggle-switch">
+            <input type="checkbox" data-setting="apply_effort_to_non_im" />
+            <span class="toggle-track"></span>
+          </span>
+        </label>
+        <label class="switch-card">
+          <div class="sw-copy">
+            <strong>详细调试日志</strong>
+            <small>日志打印每轮模式、重置原因与增量数</small>
+          </div>
+          <span class="toggle-switch">
+            <input type="checkbox" data-setting="debug_log" />
+            <span class="toggle-track"></span>
+          </span>
+        </label>
+      </div>
+
+      <!-- Collapsible Advanced Budget & Matching Rules Drawer -->
+      <div class="drawer">
+        <button id="btn-toggle-advanced" class="drawer-trigger" type="button" aria-expanded="false">
+          <span class="drawer-trigger-left">
+            <svg class="ico"><use href="#ico-sliders" /></svg>
+            <span>高级预算阈值与自定义匹配规则</span>
+          </span>
+          <svg class="ico drawer-chevron"><use href="#ico-chevron" /></svg>
+        </button>
+        <div id="advanced-body" class="drawer-body" hidden>
+          <div class="adv-num-grid">
+            <label class="field">
+              <span>单周期最大缓存轮数 (2-200)</span>
+              <input id="input-max-turns" type="number" min="2" max="200" step="1" value="25" />
+            </label>
+            <label class="field">
+              <span>空闲自动重置秒数 (0=不限)</span>
+              <input id="input-idle-seconds" type="number" min="0" max="86400" step="30" value="300" />
+            </label>
+            <label class="field">
+              <span>单周期最大字符预算</span>
+              <input id="input-max-chars" type="number" min="10000" max="2000000" step="10000" value="180000" />
+            </label>
+            <label class="field">
+              <span>图片内存上限 (MB)</span>
+              <input id="input-max-media" type="number" min="1" max="128" step="1" value="8" />
+            </label>
+            <label class="field">
+              <span>单轮 KSM 增量条数上限</span>
+              <input id="input-ksm-max" type="number" min="1" max="60" step="1" value="12" />
+            </label>
+          </div>
+
+          <div class="adv-list-grid">
+            <label class="field">
+              <span>自动匹配模型前缀（逗号或换行分隔）</span>
+              <input id="input-prefixes" type="text" placeholder="agy-cli/, antigravity-acp/, antigravity/" />
+            </label>
+            <label class="field">
+              <span>额外提供商名称关键词</span>
+              <input id="input-extra-kw" type="text" placeholder="例：magpie-agy" />
+            </label>
+            <label class="field">
+              <span>额外网关 Base URL 前缀</span>
+              <input id="input-extra-urls" type="text" placeholder="例：http://127.0.0.1:3425" />
+            </label>
+            <label class="field">
+              <span>排除模型子串（跳过本插件）</span>
+              <input id="input-excl-models" type="text" placeholder="例：flash-lite" />
+            </label>
+          </div>
+
+          <div class="adv-footer">
+            <label class="inline-check">
+              <input type="checkbox" data-setting="auto_detect" />
+              <span>启用自动前缀识别（推荐保持开启）</span>
+            </label>
+            <button id="btn-save-advanced" class="btn btn-primary" type="button">保存高级配置</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Active ACP Sessions -->
+    <section class="card panel">
+      <div class="panel-header">
+        <div class="panel-title-wrap">
+          <span class="sec-ico"><svg class="ico"><use href="#ico-layers" /></svg></span>
+          <div>
+            <h2>活跃 ACP 会话账本</h2>
+            <p class="panel-desc">实时展示每个群聊/私聊的缓存轮次进度、5 分钟热身窗倒计时与内存占用。</p>
+          </div>
+        </div>
+        <span id="sessions-count-badge" class="pill pill-muted">0 个会话</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>会话 ID</th>
+              <th>提供商</th>
+              <th>轮次进度</th>
+              <th>热身空闲窗口</th>
+              <th>上下文体积</th>
+              <th>状态</th>
+              <th class="col-action">操作</th>
+            </tr>
+          </thead>
+          <tbody id="sessions-tbody">
+            <tr><td colspan="7" class="empty-cell">暂无活跃 ACP 会话，在聊天中发一条消息后将自动点亮。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Bottom Grid: Recent Requests + (Model Auto-Detect Radar & Circuit Breakers) -->
+    <section class="two-col">
+      <article class="card panel">
+        <div class="panel-header">
+          <div class="panel-title-wrap">
+            <span class="sec-ico"><svg class="ico"><use href="#ico-orbit" /></svg></span>
+            <div>
+              <h2>最近请求时间线</h2>
+              <p class="panel-desc">最近 30 次经由本插件处理的请求明细。</p>
+            </div>
+          </div>
+          <div id="event-filters" class="chip-bar" role="tablist" aria-label="过滤请求模式">
+            <button type="button" class="chip active" data-filter="all">全部</button>
+            <button type="button" class="chip" data-filter="warm_hit">热命中</button>
+            <button type="button" class="chip" data-filter="continuation">续跑</button>
+            <button type="button" class="chip" data-filter="cold_start">冷启</button>
+            <button type="button" class="chip" data-filter="error">异常</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table compact-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>会话 / 模型</th>
+                <th>模式</th>
+                <th>档位</th>
+                <th>缓存命中</th>
+              </tr>
+            </thead>
+            <tbody id="events-tbody">
+              <tr><td colspan="5" class="empty-cell">尚无请求记录。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <div class="right-stack">
+        <article class="card panel">
+          <div class="panel-header">
+            <div class="panel-title-wrap">
+              <span class="sec-ico"><svg class="ico"><use href="#ico-radar" /></svg></span>
+              <div>
+                <h2>模型自动纳管雷达</h2>
+                <p class="panel-desc">实时扫描 KiraAI 已配置模型，确认哪些已自动进入 ACP 加速通道。</p>
+              </div>
+            </div>
+            <span id="models-count-badge" class="pill pill-muted">0 已纳管</span>
+          </div>
+          <div id="models-list" class="models-list">
+            <div class="empty-cell">正在扫描已配置模型...</div>
+          </div>
+        </article>
+
+        <article class="card panel">
+          <div class="panel-header">
+            <div class="panel-title-wrap">
+              <span class="sec-ico"><svg class="ico"><use href="#ico-shield" /></svg></span>
+              <div>
+                <h2>传输接管与熔断保护</h2>
+                <p class="panel-desc">异常自动旁路回退原生客户端，保证聊天零中断。</p>
+              </div>
+            </div>
+            <button id="btn-reset-breakers" class="btn btn-glass btn-sm" type="button">重置全部熔断</button>
+          </div>
+          <div id="breakers-list" class="breaker-list">
+            <div class="empty-cell">加载中...</div>
+          </div>
+          <div id="resets-summary" class="resets-box"></div>
+        </article>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="./js/api.js"></script>
+  <script src="./js/render.js"></script>
+  <script src="./js/app.js"></script>
+</body>
+</html>
