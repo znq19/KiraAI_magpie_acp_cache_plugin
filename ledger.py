@@ -307,9 +307,9 @@ def is_context_overflow_error(exc_or_msg: BaseException | str | None) -> bool:
     """Return True when an upstream failure indicates context/payload overflow."""
     if exc_or_msg is None:
         return False
-    status_code = getattr(exc_or_msg, "status_code", None)
-    if status_code == 413:
-        return True
+    for obj in (exc_or_msg, getattr(exc_or_msg, "__cause__", None)):
+        if obj is not None and getattr(obj, "status_code", None) == 413:
+            return True
     text = str(exc_or_msg).lower()
     if not text:
         return False
@@ -325,7 +325,7 @@ class LedgerEntry:
     system_hash: str
     messages: list[dict[str, Any]] = field(default_factory=list)
     seen_fps: set[str] = field(default_factory=set)
-    seen_order: deque[str] = field(default_factory=lambda: deque(maxlen=1200))
+    seen_order: deque[str] = field(default_factory=lambda: deque(maxlen=4000))
     last_summary_fp: str = ""
     turn_count: int = 0
     total_chars: int = 0
@@ -418,7 +418,7 @@ class ACPSessionLedger:
         """Lazily prune long-idle or excess ledgers so memory stays bounded."""
         if not self._entries:
             return
-        ttl = max(idle_reset_seconds * 2, 1800) if idle_reset_seconds > 0 else 3600
+        ttl = max(idle_reset_seconds * 2, 1800) if idle_reset_seconds > 0 else 21_600
         if len(self._entries) > 16:
             expired = [
                 k
@@ -651,7 +651,11 @@ class ACPSessionLedger:
                 if (
                     not settings.reset_on_ksm_summary
                     and role == "user"
-                    and KSM_SUMMARY_MARKER in _extract_plain_text(msg.get("content"))
+                    and _SOURCE_PREFIX_RE.sub(
+                        "", _extract_plain_text(msg.get("content")).lstrip()
+                    )
+                    .lstrip()
+                    .startswith(KSM_SUMMARY_MARKER)
                 ):
                     extra_seen_fps.append(fp)
                     continue

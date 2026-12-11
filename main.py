@@ -137,9 +137,10 @@ class MagpieACPCachePlugin(BasePlugin):
     async def terminate(self) -> None:
         global _RELOAD_HANDOFF
         self._terminated = True
-        if self._migration_task is not None and not self._migration_task.done():
-            self._migration_task.cancel()
+        task = self._migration_task
         self._migration_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
         self._unsubscribe_session_events()
         self.patches.uninstall_all()
         active = self.ledger.summary()["active_sessions"]

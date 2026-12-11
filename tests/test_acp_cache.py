@@ -1271,11 +1271,17 @@ def test_unlimited_defaults_and_context_overflow_self_healing():
     )
     assert p_after_429.mode == "warm_hit"
 
-    # Real upstream context-overflow / 413 error MUST trigger self-healing rebuild on next turn
-    ledger.abort(
-        p_after_429,
-        RuntimeError("400 Bad Request: prompt is too long (context_length_exceeded)"),
-    )
+    # Real upstream context-overflow / 413 error (including wrapped __cause__) MUST self-heal
+    class _Status413Error(Exception):
+        status_code = 413
+
+    try:
+        try:
+            raise _Status413Error("body too big")
+        except _Status413Error as inner:
+            raise RuntimeError("provider error") from inner
+    except RuntimeError as wrapped_413:
+        ledger.abort(p_after_429, wrapped_413)
     p_healed = ledger.prepare(
         key=key,
         sid="qq:dm:unlimited",
@@ -1398,6 +1404,81 @@ def test_v120_one_time_config_migration():
             assert res3 == "marked"
             assert marker_applied(fresh_dir)
             assert len(update_calls) == 1
+
+            # 5. End-to-end real deferred _migration_task hot-reload:
+            # update_plugin_config() calls old.terminate() -> new.initialize() INSIDE
+            # the running _migration_task; terminate() must NOT self-cancel it!
+            e2e_dir = Path(tmpdir) / "e2e_reload"
+            plugin_main_mod._RELOAD_HANDOFF = None
+            reloaded_insts: list[MagpieACPCachePlugin] = []
+
+            class _RealReloadMgr:
+                def __init__(self, cfg):
+                    self.plugin_configs = {"kira_magpie_acp_cache": copy.deepcopy(cfg)}
+                    self.plugin_instances = {}
+                    self.plugin_data_dir = e2e_dir
+
+                def is_plugin_enabled(self, _pid):
+                    return True
+
+                def get_plugin_config(self, pid):
+                    return copy.deepcopy(self.plugin_configs[pid])
+
+                async def update_plugin_config(self, pid, patch_cfg):
+                    for k, v in patch_cfg.items():
+                        self.plugin_configs[pid][k] = copy.deepcopy(v)
+                    old = self.plugin_instances.get(pid)
+                    if old is not None:
+                        await old.terminate()
+                    new_inst = MagpieACPCachePlugin(old.ctx, copy.deepcopy(self.plugin_configs[pid]))
+                    self.plugin_instances[pid] = new_inst
+                    await new_inst.initialize()
+                    reloaded_insts.append(new_inst)
+                    return copy.deepcopy(self.plugin_configs[pid])
+
+            rmgr = _RealReloadMgr(legacy_cfg)
+            rctx = SimpleNamespace(
+                event_bus=None,
+                plugin_mgr=rmgr,
+                get_plugin_data_dir=lambda: e2e_dir,
+            )
+            orig_delay = plugin_main_mod.MIGRATION_DELAY_S
+            plugin_main_mod.MIGRATION_DELAY_S = 0.01
+            p_old = MagpieACPCachePlugin(rctx, copy.deepcopy(legacy_cfg))
+            rmgr.plugin_instances["kira_magpie_acp_cache"] = p_old
+            try:
+                await p_old.initialize()
+                # Seed 1 warm session before migration fires so we verify zero cache loss!
+                k_warm = ("qq:dm:warm_mig", "prov", "http://127.0.0.1:3425")
+                pl = p_old.ledger.prepare(
+                    key=k_warm,
+                    sid="qq:dm:warm_mig",
+                    turn_id="tm1",
+                    resolved_messages=[
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "hello"},
+                    ],
+                    settings=p_old.settings,
+                )
+                p_old.ledger.commit(pl, assistant_text="<msg><text>hi</text></msg>")
+                assert p_old._migration_task is not None
+                await p_old._migration_task
+                assert len(reloaded_insts) == 1
+                p_new = reloaded_insts[0]
+                assert not p_new._terminated
+                assert p_new.settings.idle_reset_seconds == 0
+                assert p_new.settings.max_cached_turns == 0
+                assert p_new.settings.max_ledger_chars == 0
+                assert p_new.settings.max_media_mb == 0
+                assert p_new.settings.reset_on_ksm_summary is False
+                assert p_new.ledger.summary()["active_sessions"] == 1
+                assert p_new._migration_task is None  # Marker prevented loop!
+            finally:
+                plugin_main_mod.MIGRATION_DELAY_S = orig_delay
+                cur = rmgr.plugin_instances.get("kira_magpie_acp_cache")
+                if cur is not None and not cur._terminated:
+                    await cur.terminate()
+                plugin_main_mod._RELOAD_HANDOFF = None
 
     asyncio.run(_run())
 
