@@ -60,6 +60,12 @@ class CircuitBreaker:
         self.opened_at = None
         self.cooldown = self.base_cooldown
 
+    def reset(self) -> None:
+        self.consecutive_failures = 0
+        self.opened_at = None
+        self.cooldown = self.base_cooldown
+        self.last_error = ""
+
     def record_failure(self, exc: BaseException) -> None:
         self.total_failures += 1
         self.consecutive_failures += 1
@@ -246,3 +252,11 @@ class PatchRegistry:
             snap["active"] = handle.active
             out.append(snap)
         return out
+
+    def reset_breaker(self, name: str | None = None) -> list[str]:
+        reset_names: list[str] = []
+        for handle in self._handles:
+            if name is None or handle.name == name:
+                handle.breaker.reset()
+                reset_names.append(handle.name)
+        return reset_names

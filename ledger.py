@@ -356,6 +356,7 @@ class ACPSessionLedger:
 
     def __init__(self) -> None:
         self._entries: dict[tuple[str, str, str], LedgerEntry] = {}
+        self._recent_events: deque[dict[str, Any]] = deque(maxlen=30)
         self.stats: dict[str, Any] = {
             "total_requests": 0,
             "warm_hits": 0,
@@ -425,6 +426,69 @@ class ACPSessionLedger:
         self.stats["usage_cache_read_total"] += cached
         self.stats["usage_samples"] += 1
         self.stats["last_cache_hit_rate"] = round(cached / input_tokens * 100.0, 1)
+
+    def record_event(
+        self,
+        *,
+        sid: str,
+        mode: str,
+        reason: str = "",
+        effort: str = "default",
+        model: str = "",
+        wire_msgs: int = 0,
+        ksm_deltas: int = 0,
+        msg_ids: int = 0,
+        input_tokens: int | None = None,
+        cached_tokens: int | None = None,
+        output_tokens: int | None = None,
+        status: str = "ok",
+    ) -> None:
+        hit_rate = None
+        if input_tokens and input_tokens > 0 and cached_tokens is not None:
+            hit_rate = round(max(0, int(cached_tokens)) / int(input_tokens) * 100.0, 1)
+        self._recent_events.appendleft(
+            {
+                "ts": int(time.time()),
+                "sid": sid,
+                "mode": mode,
+                "reason": reason,
+                "effort": effort or "default",
+                "model": model,
+                "wire_msgs": wire_msgs,
+                "ksm_deltas": ksm_deltas,
+                "msg_ids": msg_ids,
+                "input_tokens": input_tokens,
+                "cached_tokens": cached_tokens,
+                "output_tokens": output_tokens,
+                "hit_rate": hit_rate,
+                "status": status,
+            }
+        )
+
+    def list_sessions(self, now: float | None = None) -> list[dict[str, Any]]:
+        ts = time.monotonic() if now is None else now
+        out: list[dict[str, Any]] = []
+        for entry in sorted(
+            self._entries.values(), key=lambda e: e.last_used_at, reverse=True
+        ):
+            out.append(
+                {
+                    "sid": entry.sid,
+                    "provider": entry.key[1],
+                    "base_url": entry.key[2],
+                    "turn_count": entry.turn_count,
+                    "wire_msgs": len(entry.messages),
+                    "total_chars": entry.total_chars,
+                    "media_kb": round(entry.media_bytes / 1024.0, 1),
+                    "idle_seconds": max(0, int(ts - entry.last_used_at)),
+                    "has_ksm_summary": bool(entry.last_summary_fp),
+                    "dirty": entry.dirty,
+                }
+            )
+        return out
+
+    def recent_events(self) -> list[dict[str, Any]]:
+        return list(self._recent_events)
 
     def prepare(
         self,

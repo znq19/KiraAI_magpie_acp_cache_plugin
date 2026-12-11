@@ -16,12 +16,13 @@ from typing import Any
 
 from core.agent.message import provider_message_dict
 from core.chat.message_utils import KiraMessageBatchEvent
-from core.plugin import BasePlugin, Priority, logger, on, register
+from core.plugin import BasePlugin, PageMenu, PluginPage, Priority, logger, on, register
 from core.provider.llm_model import LLMRequest, LLMResponse
 from core.utils.media_refs import resolve_media_references
 
 from .ledger import ACPSessionLedger, TurnPlan, message_fingerprint
 from .matcher import (
+    VALID_EFFORTS,
     PluginSettings,
     apply_anthropic_effort,
     apply_openai_effort,
@@ -33,6 +34,8 @@ from .matcher import (
 from .patches import CircuitBreaker, PatchRegistry, install_patch
 from .stream_usage import stream_anthropic_with_merged_usage
 
+PLUGIN_ID = "kira_magpie_acp_cache"
+PLUGIN_VERSION = "1.1.0"
 _CTX_ATTR = "_kira_magpie_acp_ctx"
 _RELOAD_HANDOFF_TTL = 15.0
 _RELOAD_HANDOFF: tuple[float, ACPSessionLedger] | None = None
@@ -90,7 +93,12 @@ class MagpieACPCachePlugin(BasePlugin):
         self._unsubscribe_session_events()
         self.patches.uninstall_all()
         active = self.ledger.summary()["active_sessions"]
-        if self.settings.enabled and self.settings.enable_ledger and active > 0:
+        has_state = (
+            active > 0
+            or self.ledger.stats["total_requests"] > 0
+            or bool(self.ledger.recent_events())
+        )
+        if self.settings.enabled and self.settings.enable_ledger and has_state:
             _RELOAD_HANDOFF = (time.monotonic(), self.ledger)
         else:
             _RELOAD_HANDOFF = None
@@ -307,6 +315,38 @@ class MagpieACPCachePlugin(BasePlugin):
         return plan, plan.wire_messages
 
     @staticmethod
+    def _client_model_name(client: Any) -> str:
+        model = unwrap_client_model(client)
+        return str(getattr(model, "model_name", "") or "")
+
+    def _record_request_event(
+        self,
+        *,
+        client: Any,
+        plan: TurnPlan | None,
+        effort: str,
+        wire_msgs: int,
+        input_tokens: int | None = None,
+        cached_tokens: int | None = None,
+        output_tokens: int | None = None,
+        status: str = "ok",
+    ) -> None:
+        self.ledger.record_event(
+            sid=plan.sid if plan is not None else "non-im",
+            mode=plan.mode if plan is not None else "passthrough",
+            reason=plan.reset_reason if plan is not None else "",
+            effort=effort or "default",
+            model=self._client_model_name(client),
+            wire_msgs=wire_msgs,
+            ksm_deltas=plan.delta_count if plan is not None else 0,
+            msg_ids=len(plan.synced_msg_ids) if plan is not None else 0,
+            input_tokens=input_tokens,
+            cached_tokens=cached_tokens,
+            output_tokens=output_tokens,
+            status=status,
+        )
+
+    @staticmethod
     def _assemble_tool_calls(tool_acc: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for idx in sorted(tool_acc):
@@ -413,9 +453,26 @@ class MagpieACPCachePlugin(BasePlugin):
                         assistant_text="".join(text_parts),
                         tool_calls=plugin._assemble_tool_calls(tool_acc) or None,
                     )
+                plugin._record_request_event(
+                    client=client_self,
+                    plan=plan,
+                    effort=effort,
+                    wire_msgs=len(wire_messages),
+                    input_tokens=final_usage.get("input_tokens") if final_usage else None,
+                    cached_tokens=final_usage.get("cached_tokens") if final_usage else None,
+                    output_tokens=final_usage.get("output_tokens") if final_usage else None,
+                    status="ok",
+                )
             except BaseException:
                 if plan is not None:
                     plugin.ledger.abort(plan)
+                plugin._record_request_event(
+                    client=client_self,
+                    plan=plan,
+                    effort=effort,
+                    wire_msgs=len(wire_messages),
+                    status="error",
+                )
                 raise
 
         return wrapped_chat_stream
@@ -461,10 +518,24 @@ class MagpieACPCachePlugin(BasePlugin):
             except AnthropicError as exc:
                 if plan is not None:
                     plugin.ledger.abort(plan)
+                plugin._record_request_event(
+                    client=client_self,
+                    plan=plan,
+                    effort=effort,
+                    wire_msgs=len(wire_messages),
+                    status="error",
+                )
                 raise ProviderAPIError(str(exc)) from exc
             except BaseException:
                 if plan is not None:
                     plugin.ledger.abort(plan)
+                plugin._record_request_event(
+                    client=client_self,
+                    plan=plan,
+                    effort=effort,
+                    wire_msgs=len(wire_messages),
+                    status="error",
+                )
                 raise
 
             elapsed = round(time.perf_counter() - start_time, 2)
@@ -477,6 +548,16 @@ class MagpieACPCachePlugin(BasePlugin):
                     assistant_text=resp.text_response or "",
                     tool_calls=resp.tool_calls or None,
                 )
+            plugin._record_request_event(
+                client=client_self,
+                plan=plan,
+                effort=effort,
+                wire_msgs=len(wire_messages),
+                input_tokens=resp.input_tokens,
+                cached_tokens=resp.cached_tokens,
+                output_tokens=resp.output_tokens,
+                status="error" if resp.status == "error" else "ok",
+            )
             return resp
 
         return wrapped_chat
@@ -570,9 +651,26 @@ class MagpieACPCachePlugin(BasePlugin):
                         assistant_text="".join(text_parts),
                         tool_calls=plugin._assemble_tool_calls(tool_acc) or None,
                     )
+                plugin._record_request_event(
+                    client=client_self,
+                    plan=plan,
+                    effort=effort,
+                    wire_msgs=len(wire_messages),
+                    input_tokens=final_usage.get("input_tokens") if final_usage else None,
+                    cached_tokens=final_usage.get("cached_tokens") if final_usage else None,
+                    output_tokens=final_usage.get("output_tokens") if final_usage else None,
+                    status="ok",
+                )
             except BaseException:
                 if plan is not None:
                     plugin.ledger.abort(plan)
+                plugin._record_request_event(
+                    client=client_self,
+                    plan=plan,
+                    effort=effort,
+                    wire_msgs=len(wire_messages),
+                    status="error",
+                )
                 raise
 
         return wrapped_chat_stream
@@ -614,6 +712,13 @@ class MagpieACPCachePlugin(BasePlugin):
             except BaseException:
                 if plan is not None:
                     plugin.ledger.abort(plan)
+                plugin._record_request_event(
+                    client=client_self,
+                    plan=plan,
+                    effort=effort,
+                    wire_msgs=len(wire_messages),
+                    status="error",
+                )
                 raise
 
             breaker.record_ok()
@@ -624,9 +729,236 @@ class MagpieACPCachePlugin(BasePlugin):
                     assistant_text=resp.text_response or "",
                     tool_calls=resp.tool_calls or None,
                 )
+            plugin._record_request_event(
+                client=client_self,
+                plan=plan,
+                effort=effort,
+                wire_msgs=len(wire_messages),
+                input_tokens=resp.input_tokens,
+                cached_tokens=resp.cached_tokens,
+                output_tokens=resp.output_tokens,
+                status="error" if resp.status == "error" else "ok",
+            )
             return resp
 
         return wrapped_chat
+
+    # ── Sidebar WebUI Page & Management APIs ─────────────────────────
+
+    @staticmethod
+    def _serialize_settings(s: PluginSettings) -> dict[str, Any]:
+        return {
+            "enabled": s.enabled,
+            "auto_detect": s.auto_detect,
+            "model_prefixes": list(s.model_prefixes),
+            "thinking_effort": s.thinking_effort,
+            "apply_effort_to_non_im": s.apply_effort_to_non_im,
+            "enable_ledger": s.enable_ledger,
+            "max_cached_turns": s.max_cached_turns,
+            "idle_reset_seconds": s.idle_reset_seconds,
+            "max_ledger_chars": s.max_ledger_chars,
+            "max_media_mb": s.max_media_mb,
+            "ksm_delta_sync": s.ksm_delta_sync,
+            "ksm_delta_max_items": s.ksm_delta_max_items,
+            "sync_reply_message_ids": s.sync_reply_message_ids,
+            "fix_anthropic_stream_usage": s.fix_anthropic_stream_usage,
+            "debug_log": s.debug_log,
+        }
+
+    @register.page(
+        "/index",
+        auth=True,
+        menu=PageMenu(
+            label={"zh": "ACP 缓存", "en": "ACP Cache"},
+            icon="icon.svg",
+            order=96,
+        ),
+    )
+    def page_dashboard(self) -> PluginPage:
+        return PluginPage.from_folder("./web")
+
+    @register.api(method="GET", path="/status", auth=True)
+    async def api_status(self) -> dict[str, Any]:
+        return {
+            "plugin_id": PLUGIN_ID,
+            "version": PLUGIN_VERSION,
+            "summary": self.ledger.summary(),
+            "sessions": self.ledger.list_sessions(),
+            "recent_events": self.ledger.recent_events(),
+            "health": self.patches.health(),
+            "settings": self._serialize_settings(self.settings),
+            "valid_efforts": list(VALID_EFFORTS),
+        }
+
+    @register.api(method="POST", path="/reset", auth=True)
+    async def api_reset(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        data = payload if isinstance(payload, dict) else {}
+        if data.get("all"):
+            cleared = self.ledger.clear_all()
+            return {"ok": True, "cleared": cleared, "scope": "all"}
+        sid = str(data.get("sid") or "").strip()
+        if not sid:
+            return {"ok": False, "error": "missing sid or all"}
+        cleared = self.ledger.invalidate_session(sid)
+        return {"ok": True, "cleared": cleared, "scope": sid}
+
+    @register.api(method="POST", path="/breaker/reset", auth=True)
+    async def api_breaker_reset(
+        self, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        data = payload if isinstance(payload, dict) else {}
+        known = {h["name"] for h in self.patches.health()}
+        if data.get("all"):
+            return {"ok": True, "reset": self.patches.reset_breaker(None)}
+        name = str(data.get("name") or "").strip()
+        if not name or name not in known:
+            return {"ok": False, "error": f"unknown patch: {name}"}
+        return {"ok": True, "reset": self.patches.reset_breaker(name)}
+
+    @register.api(method="POST", path="/settings", auth=True)
+    async def api_settings(
+        self, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        data = payload if isinstance(payload, dict) else {}
+        if not data:
+            return {"ok": False, "error": "empty settings payload"}
+
+        mgr = getattr(self.ctx, "plugin_mgr", None)
+        base_cfg: dict[str, Any] = {}
+        mgr_cfgs = getattr(mgr, "plugin_configs", None) if mgr is not None else None
+        if isinstance(mgr_cfgs, dict) and isinstance(mgr_cfgs.get(PLUGIN_ID), dict):
+            base_cfg = copy.deepcopy(mgr_cfgs[PLUGIN_ID])
+        elif isinstance(self.plugin_cfg, dict):
+            base_cfg = copy.deepcopy(self.plugin_cfg)
+
+        sec_gen = (
+            dict(base_cfg["section_general"])
+            if isinstance(base_cfg.get("section_general"), dict)
+            else {
+                "enabled": self.settings.enabled,
+                "auto_detect": self.settings.auto_detect,
+                "model_prefixes": list(self.settings.model_prefixes),
+                "extra_provider_keywords": list(self.settings.extra_provider_keywords),
+                "extra_base_urls": list(self.settings.extra_base_urls),
+                "exclude_models": list(self.settings.exclude_models),
+                "exclude_providers": list(self.settings.exclude_providers),
+            }
+        )
+        sec_think = (
+            dict(base_cfg["section_thinking"])
+            if isinstance(base_cfg.get("section_thinking"), dict)
+            else {
+                "thinking_effort": self.settings.thinking_effort,
+                "apply_effort_to_non_im": self.settings.apply_effort_to_non_im,
+            }
+        )
+        sec_ledger = (
+            dict(base_cfg["section_ledger"])
+            if isinstance(base_cfg.get("section_ledger"), dict)
+            else {
+                "enable_ledger": self.settings.enable_ledger,
+                "max_cached_turns": self.settings.max_cached_turns,
+                "idle_reset_seconds": self.settings.idle_reset_seconds,
+                "max_ledger_chars": self.settings.max_ledger_chars,
+                "max_media_mb": self.settings.max_media_mb,
+                "ksm_delta_sync": self.settings.ksm_delta_sync,
+                "ksm_delta_max_items": self.settings.ksm_delta_max_items,
+                "sync_reply_message_ids": self.settings.sync_reply_message_ids,
+            }
+        )
+        sec_compat = (
+            dict(base_cfg["section_compat"])
+            if isinstance(base_cfg.get("section_compat"), dict)
+            else {
+                "fix_anthropic_stream_usage": self.settings.fix_anthropic_stream_usage,
+                "debug_log": self.settings.debug_log,
+            }
+        )
+
+        changed_sections: set[str] = set()
+
+        if "enabled" in data:
+            sec_gen["enabled"] = bool(data["enabled"])
+            changed_sections.add("section_general")
+        if "auto_detect" in data:
+            sec_gen["auto_detect"] = bool(data["auto_detect"])
+            changed_sections.add("section_general")
+
+        if "thinking_effort" in data:
+            effort = str(data["thinking_effort"] or "").strip().lower()
+            if effort not in VALID_EFFORTS:
+                return {"ok": False, "error": f"invalid thinking_effort: {effort}"}
+            sec_think["thinking_effort"] = effort
+            changed_sections.add("section_thinking")
+        if "apply_effort_to_non_im" in data:
+            sec_think["apply_effort_to_non_im"] = bool(data["apply_effort_to_non_im"])
+            changed_sections.add("section_thinking")
+
+        if "enable_ledger" in data:
+            sec_ledger["enable_ledger"] = bool(data["enable_ledger"])
+            changed_sections.add("section_ledger")
+        if "max_cached_turns" in data:
+            try:
+                val = int(data["max_cached_turns"])
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid max_cached_turns"}
+            sec_ledger["max_cached_turns"] = max(2, min(200, val))
+            changed_sections.add("section_ledger")
+        if "idle_reset_seconds" in data:
+            try:
+                val = int(data["idle_reset_seconds"])
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid idle_reset_seconds"}
+            sec_ledger["idle_reset_seconds"] = max(0, min(86400, val))
+            changed_sections.add("section_ledger")
+        if "ksm_delta_sync" in data:
+            sec_ledger["ksm_delta_sync"] = bool(data["ksm_delta_sync"])
+            changed_sections.add("section_ledger")
+        if "sync_reply_message_ids" in data:
+            sec_ledger["sync_reply_message_ids"] = bool(data["sync_reply_message_ids"])
+            changed_sections.add("section_ledger")
+
+        if "fix_anthropic_stream_usage" in data:
+            sec_compat["fix_anthropic_stream_usage"] = bool(
+                data["fix_anthropic_stream_usage"]
+            )
+            changed_sections.add("section_compat")
+        if "debug_log" in data:
+            sec_compat["debug_log"] = bool(data["debug_log"])
+            changed_sections.add("section_compat")
+
+        if not changed_sections:
+            return {"ok": False, "error": "no recognized settings keys"}
+
+        section_map = {
+            "section_general": sec_gen,
+            "section_thinking": sec_think,
+            "section_ledger": sec_ledger,
+            "section_compat": sec_compat,
+        }
+        patch_cfg = {k: section_map[k] for k in changed_sections}
+        merged = dict(base_cfg)
+        merged.update(patch_cfg)
+
+        updater = getattr(mgr, "update_plugin_config", None) if mgr is not None else None
+        if callable(updater):
+            updated_cfg = await updater(PLUGIN_ID, patch_cfg)
+            new_settings = PluginSettings.from_raw(updated_cfg)
+            return {
+                "ok": True,
+                "persisted": True,
+                "settings": self._serialize_settings(new_settings),
+            }
+
+        self.plugin_cfg = merged
+        self.settings = PluginSettings.from_raw(merged)
+        if not self.settings.enabled or not self.settings.enable_ledger:
+            self.ledger.clear_all()
+        return {
+            "ok": True,
+            "persisted": False,
+            "settings": self._serialize_settings(self.settings),
+        }
 
     # ── Overview Dashboard Widget ────────────────────────────────────
 

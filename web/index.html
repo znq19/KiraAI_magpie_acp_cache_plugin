@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Magpie Antigravity ACP Cache — KiraAI</title>
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge" aria-hidden="true">⚡</div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>Magpie 反重力 ACP 缓存</h1>
+            <span id="version-badge" class="pill pill-muted">v1.1.0</span>
+            <span id="status-pill" class="pill pill-ok">连接中...</span>
+          </div>
+          <p class="subtitle">
+            KiraAI × Magpie <code>agy-cli</code> 会话保活监控、实时思考档位切换与 KSM 增量同步面板
+          </p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="poll-indicator" class="poll-text">每 3 秒自动刷新</span>
+        <button id="btn-refresh" class="btn btn-secondary" type="button">立即刷新</button>
+        <button id="btn-reset-all" class="btn btn-danger" type="button">重置全部会话</button>
+      </div>
+    </header>
+
+    <section class="kpi-grid" aria-label="核心指标">
+      <article class="card kpi-card">
+        <div class="kpi-label">平均缓存命中率</div>
+        <div id="kpi-cache-rate" class="kpi-value">--</div>
+        <div id="kpi-cache-sub" class="kpi-sub">等待首轮用量统计</div>
+      </article>
+      <article class="card kpi-card">
+        <div class="kpi-label">会话保活复用率</div>
+        <div id="kpi-reuse-rate" class="kpi-value">--</div>
+        <div id="kpi-reuse-sub" class="kpi-sub">热命中 0 · 续跑 0 · 冷启 0</div>
+      </article>
+      <article class="card kpi-card">
+        <div class="kpi-label">活跃保活会话</div>
+        <div id="kpi-sessions" class="kpi-value">0</div>
+        <div id="kpi-sessions-sub" class="kpi-sub">KSM 增量 0 · msg_id 同步 0</div>
+      </article>
+      <article class="card kpi-card">
+        <div class="kpi-label">当前思考档位</div>
+        <div id="kpi-effort" class="kpi-value">default</div>
+        <div id="kpi-effort-sub" class="kpi-sub">接管点健康检查中</div>
+      </article>
+    </section>
+
+    <section class="card panel">
+      <div class="panel-header">
+        <div>
+          <h2>实时控制（热生效，不丢缓存）</h2>
+          <p class="panel-desc">修改后立即持久化到 KiraAI 插件配置并保留当前已热身的 ACP 会话账本。</p>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <div class="control-title">思考档位（Thinking Effort）</div>
+        <div id="effort-pills" class="effort-bar" role="radiogroup" aria-label="Thinking Effort">
+          <button type="button" class="effort-btn" data-effort="default">default · 默认</button>
+          <button type="button" class="effort-btn" data-effort="minimal">minimal · 极速</button>
+          <button type="button" class="effort-btn" data-effort="low">low · 轻量</button>
+          <button type="button" class="effort-btn" data-effort="medium">medium · 均衡</button>
+          <button type="button" class="effort-btn" data-effort="high">high · 深度</button>
+          <button type="button" class="effort-btn" data-effort="xhigh">xhigh · 极限</button>
+        </div>
+        <div id="effort-hint" class="hint-text">default：跟随 Magpie / 模型默认配置，不额外覆盖。</div>
+      </div>
+
+      <div class="switch-grid">
+        <label class="switch-item">
+          <span>
+            <strong>总开关（ACP 缓存加速）</strong>
+            <small>关闭后所有请求原样透传</small>
+          </span>
+          <input type="checkbox" data-setting="enabled" />
+        </label>
+        <label class="switch-item">
+          <span>
+            <strong>严格追加会话账本</strong>
+            <small>保持前缀字节级一致以保活 ACP</small>
+          </span>
+          <input type="checkbox" data-setting="enable_ledger" />
+        </label>
+        <label class="switch-item">
+          <span>
+            <strong>KSM 跨会话 / 偷看增量同步</strong>
+            <small>新消息以 delta 附末尾不破缓存</small>
+          </span>
+          <input type="checkbox" data-setting="ksm_delta_sync" />
+        </label>
+        <label class="switch-item">
+          <span>
+            <strong>同步回复 message_id</strong>
+            <small>保撤回/引用能力且不改写历史</small>
+          </span>
+          <input type="checkbox" data-setting="sync_reply_message_ids" />
+        </label>
+        <label class="switch-item">
+          <span>
+            <strong>修复 Anthropic 流式缓存统计</strong>
+            <small>合并 message_delta 缓存读数</small>
+          </span>
+          <input type="checkbox" data-setting="fix_anthropic_stream_usage" />
+        </label>
+        <label class="switch-item">
+          <span>
+            <strong>详细调试日志</strong>
+            <small>记录每轮命中/重置原因与 KSM 条数</small>
+          </span>
+          <input type="checkbox" data-setting="debug_log" />
+        </label>
+      </div>
+
+      <div class="numeric-bar">
+        <label class="num-field">
+          <span>单周期最大缓存轮数</span>
+          <input id="input-max-turns" type="number" min="2" max="200" step="1" value="25" />
+        </label>
+        <label class="num-field">
+          <span>空闲自动重置（秒，0=关闭）</span>
+          <input id="input-idle-seconds" type="number" min="0" max="86400" step="30" value="300" />
+        </label>
+        <button id="btn-save-numeric" class="btn btn-primary" type="button">保存阈值</button>
+      </div>
+    </section>
+
+    <section class="card panel">
+      <div class="panel-header">
+        <div>
+          <h2>活跃 ACP 会话账本</h2>
+          <p class="panel-desc">每个会话独立维护严格追加前缀；可按需单独重置某个会话以立即冷启同步。</p>
+        </div>
+        <span id="sessions-count-badge" class="pill pill-muted">0 个会话</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>会话 ID</th>
+              <th>提供商</th>
+              <th>轮数 / 消息</th>
+              <th>上下文体积</th>
+              <th>空闲时长</th>
+              <th>状态</th>
+              <th class="col-action">操作</th>
+            </tr>
+          </thead>
+          <tbody id="sessions-tbody">
+            <tr><td colspan="7" class="empty-cell">暂无活跃 ACP 会话，发一条消息后将自动显示。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="two-col">
+      <article class="card panel">
+        <div class="panel-header">
+          <div>
+            <h2>最近请求记录</h2>
+            <p class="panel-desc">最近 30 次命中本插件的请求详情与缓存命中率。</p>
+          </div>
+          <span id="events-count-badge" class="pill pill-muted">0 条</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table compact-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>会话</th>
+                <th>模式</th>
+                <th>档位</th>
+                <th>缓存 / 输入</th>
+              </tr>
+            </thead>
+            <tbody id="events-tbody">
+              <tr><td colspan="5" class="empty-cell">尚无请求记录。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="card panel">
+        <div class="panel-header">
+          <div>
+            <h2>传输接管点 &amp; 熔断保护</h2>
+            <p class="panel-desc">连续异常自动熔断旁路回退原生客户端，保障聊天不中断。</p>
+          </div>
+          <button id="btn-reset-breakers" class="btn btn-secondary btn-sm" type="button">重置全部熔断</button>
+        </div>
+        <div id="breakers-list" class="breaker-list">
+          <div class="empty-cell">加载中...</div>
+        </div>
+        <div id="resets-summary" class="resets-box"></div>
+      </article>
+    </section>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="./js/api.js"></script>
+  <script src="./js/render.js"></script>
+  <script src="./js/app.js"></script>
+</body>
+</html>

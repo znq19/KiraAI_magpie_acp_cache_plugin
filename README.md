@@ -42,7 +42,8 @@
   - 其他群/私聊新聊的内容、以及 KSM 偷看池 `[msg_type: peek]` 消息，会以**增量块**自动附在本轮末尾，**不破坏前面的 Prompt Cache，也不丢失任何跨会话记忆**。
   - 自动识别 KSM 的硬重开摘要（`[前情摘要|系统注入]`）与跨会话路由（`route_hop`），无缝同步重置账本。
   - 上一轮机器人发出的 `message_id` 也会以轻量备注增量告知模型，**不影响撤回/引用自己消息**。
-- **多档思考力度真实可切**：WebUI 下拉框支持 `default`（默认，走 Magpie/模型默认不做覆盖）、`minimal`、`low`、`medium`、`high`、`xhigh`，保存即热生效。
+- **独立侧边栏 WebUI 控制台（v1.1.0 新增）**：在 KiraAI WebUI 左侧菜单提供 **`ACP 缓存`** 专属页面，实时查看平均缓存命中率、会话保活复用率、活跃会话账本列表、最近 30 条请求详情与熔断器状态；支持一键切换思考档位、热开关核心选项、单会话/全量手动重置，且修改配置时不丢失已热身缓存。
+- **多档思考力度真实可切**：侧边栏控制台与插件配置页均支持 `default`（默认，走 Magpie/模型默认不做覆盖）、`minimal`、`low`、`medium`、`high`、`xhigh`，点击/保存即热生效。
 - **修复流式缓存统计**：自动合并 Anthropic SSE `message_delta` 中的 `input_tokens` 与 `cache_read_input_tokens`，让 KiraAI 控制台日志和 `KiraAI_token_stats_plugin` 都能看到真实缓存命中率。
 - **面向未来 Magpie 更新的高兼容性**：**完全不修改** Magpie 插件目录（`node_modules`），也**完全不修改** KiraAI 核心代码；只依赖所有有状态 ACP / Prefix Cache 协议通用的「严格追加前缀」不变量与标准协议头/字段，自带熔断保护，随时放心升级 Magpie 与 KiraAI。
 
@@ -122,7 +123,7 @@
 
 ## 如何确认插件已经生效？
 
-1. **WebUI 概览页卡片**：启用后，KiraAI 概览页会出现 **`ACP 缓存复用率`** 统计小卡片（零新增 LLM 工具，不占用任何工具 Token 预算）。
+1. **侧边栏专属 WebUI 控制台 & 概览页卡片**：启用后，KiraAI 左侧导航栏会出现 **`ACP 缓存`** 页面（带实时 KPI、活跃会话列表、最近请求记录、思考档位一键切换与会话重置按钮），概览页同时提供 **`ACP 缓存复用率`** 小卡片（零新增 LLM 工具，不占用任何工具 Token 预算）。
 2. **查看后台日志**：连续聊 2–3 句后，观察 KiraAI 日志：
    - 第 1 句（冷启动）：`Cached tokens: 0`
    - 第 2 句起（命中缓存）：`Cached tokens: 43xxx (Cache hit rate: 85~95%)`，耗时大幅下降！
