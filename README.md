@@ -122,12 +122,11 @@
 
 ## 如何确认插件已经生效？
 
-1. **WebUI 概览页卡片**：启用后，KiraAI 概览页会出现 **`ACP 缓存复用率`** 统计小卡片。
+1. **WebUI 概览页卡片**：启用后，KiraAI 概览页会出现 **`ACP 缓存复用率`** 统计小卡片（零新增 LLM 工具，不占用任何工具 Token 预算）。
 2. **查看后台日志**：连续聊 2–3 句后，观察 KiraAI 日志：
    - 第 1 句（冷启动）：`Cached tokens: 0`
    - 第 2 句起（命中缓存）：`Cached tokens: 43xxx (Cache hit rate: 85~95%)`，耗时大幅下降！
-3. **让机器人自检**：直接问机器人「查看一下 ACP 缓存状态」或「重置当前会话的 ACP 缓存」，它会调用内置工具 `magpie_acp_cache_control` 返回实时数据（活跃会话数、命中率、KSM 增量次数、熔断状态等）。
-4. **排障模式**：如果发现某会话总是冷启动，可在配置里打开 `debug_log`，日志会清晰打印每次重置原因（如 `system_changed`、`idle_expired`、`ksm_summary_reset`、`max_turns`）。
+3. **排障模式**：如果发现某会话总是冷启动，可在配置里打开 `debug_log`，日志会清晰打印每次重置原因（如 `system_changed`、`idle_expired`、`ksm_summary_reset`、`max_turns`）。
    - 小提示：如果频繁看到 `system_changed`，请确认 KiraAI 设置中的「动态提示词位置（`dynamic_prompt_position`）」和「记忆提示词位置（`memory_prompt_position`）」已设为 `latest_user`（KiraAI 默认值）。
 
 ---

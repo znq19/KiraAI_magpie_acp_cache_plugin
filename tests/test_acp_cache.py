@@ -630,9 +630,8 @@ def test_plugin_end_to_end_anthropic_and_accelerator_proxy_composition():
             # Original req2.messages never mutated (failover-safe).
             assert req2.messages[2].content == '<msg message_id="888"><text>hi 1</text></msg>'
 
-            # Diagnostic tool and Overview widget work cleanly
-            status_text = await plugin.tool_acp_cache_control(ev, action="status")
-            assert "warm=1" in status_text and "cold=1" in status_text
+            # Overview widget works cleanly and plugin registers zero LLM tools (zero tool token bloat)
+            assert not hasattr(plugin, "tool_acp_cache_control")
             assert "%" in plugin.widget_acp_cache_rate()
 
             # Session deletion event cleans ledger

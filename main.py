@@ -628,7 +628,7 @@ class MagpieACPCachePlugin(BasePlugin):
 
         return wrapped_chat
 
-    # ── Overview Dashboard Widget & Compact Diagnostic Tool ──────────
+    # ── Overview Dashboard Widget ────────────────────────────────────
 
     @register.widget(
         label={"zh": "ACP 缓存复用率", "en": "ACP Cache Reuse"},
@@ -642,48 +642,3 @@ class MagpieACPCachePlugin(BasePlugin):
         if snap["avg_cache_hit_rate"] is not None:
             return f"{snap['avg_cache_hit_rate']:.1f}% ({snap['warm_hits']}/{snap['total_requests']})"
         return f"{snap['session_reuse_rate']:.1f}% ({snap['active_sessions']} active)"
-
-    @register.tool(
-        name="magpie_acp_cache_control",
-        description="Inspect Magpie Antigravity ACP cache stats or reset the current session's ACP ledger.",
-        params={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["status", "reset_current", "reset_all"],
-                    "description": "status = show live cache & ledger metrics; reset_current = reset this chat's ACP cache ledger; reset_all = reset all ledgers.",
-                }
-            },
-            "required": ["action"],
-        },
-    )
-    async def tool_acp_cache_control(
-        self, event: KiraMessageBatchEvent, action: str = "status"
-    ) -> str:
-        act = str(action or "status").strip().lower()
-        if act == "reset_current":
-            sid = str(getattr(event, "sid", "") or "")
-            removed = self.ledger.invalidate_session(sid)
-            return f"Reset {removed} ACP cache ledger(s) for session {sid or 'current'}."
-        if act == "reset_all":
-            removed = self.ledger.clear_all()
-            return f"Reset all {removed} active ACP cache ledger(s)."
-
-        snap = self.ledger.summary()
-        health = self.patches.health()
-        tripped = [h["name"] for h in health if h.get("tripped")]
-        avg_rate = (
-            f"{snap['avg_cache_hit_rate']:.1f}%"
-            if snap["avg_cache_hit_rate"] is not None
-            else "N/A"
-        )
-        return (
-            f"[Magpie ACP Cache] active_sessions={snap['active_sessions']}, "
-            f"requests={snap['total_requests']} (warm={snap['warm_hits']}, "
-            f"cont={snap['continuations']}, cold={snap['cold_starts']}), "
-            f"reuse={snap['session_reuse_rate']:.1f}%, avg_cache_hit={avg_rate}, "
-            f"effort={self.settings.thinking_effort}, "
-            f"ksm_deltas={snap['ksm_deltas_synced']}, msg_id_syncs={snap['msg_id_syncs']}, "
-            f"resets={snap['resets_by_reason']}, tripped={tripped or 'none'}"
-        )
