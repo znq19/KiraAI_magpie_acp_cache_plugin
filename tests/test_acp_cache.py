@@ -316,7 +316,8 @@ def test_ksm_cross_session_delta_and_hard_reset():
     assert p3.delta_count == 0
     ledger.commit(p3, assistant_text="<msg><text>嗯哼</text></msg>", now=142.0)
 
-    # KSM hard_reset with SUMMARY_MARKER triggers clean ledger reset!
+    # By default (reset_on_ksm_summary=False), KSM's background [前情摘要|系统注入]
+    # keeps the warm ACP cache intact and skips re-injecting the redundant summary.
     t4_in = [
         sys_msg,
         {"role": "user", "content": f"{KSM_SUMMARY_MARKER} 以下是更早对话的自动摘要：聊了开黑。"},
@@ -325,8 +326,25 @@ def test_ksm_cross_session_delta_and_hard_reset():
     p4 = ledger.prepare(
         key=key, sid="qq:dm:100001", turn_id="t4", resolved_messages=t4_in, settings=settings, now=160.0
     )
-    assert p4.mode == "cold_start"
-    assert p4.reset_reason == "ksm_summary_reset"
+    assert p4.mode == "warm_hit"
+    assert p4.delta_count == 0
+    assert KSM_SUMMARY_MARKER not in p4.wire_messages[-1]["content"]
+    ledger.commit(p4, assistant_text="<msg><text>继续聊</text></msg>", now=162.0)
+
+    # When explicitly enabled (reset_on_ksm_summary=True), a new KSM summary resets cleanly.
+    opt_in = PluginSettings(
+        ksm_delta_sync=True, sync_reply_message_ids=True, reset_on_ksm_summary=True
+    )
+    t5_in = [
+        sys_msg,
+        {"role": "user", "content": f"{KSM_SUMMARY_MARKER} 新一轮自动摘要：聊完开黑又继续聊。"},
+        {"role": "user", "content": "<system_reminder>t5</system_reminder>\n[message_id: 6] 走起"},
+    ]
+    p5 = ledger.prepare(
+        key=key, sid="qq:dm:100001", turn_id="t5", resolved_messages=t5_in, settings=opt_in, now=180.0
+    )
+    assert p5.mode == "cold_start"
+    assert p5.reset_reason == "ksm_summary_reset"
 
 
 # ── 5. Tool Loop + Mid-Turn add_message_ids + Midflight Steering ────
@@ -953,7 +971,7 @@ def test_sidebar_webui_page_assets_and_bindings():
     from webui.plugin_bindings import PluginWebBindings
 
     manifest = json.loads((PLUGIN_DIR / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.1.0"
+    assert manifest["version"] == "1.2.0"
     assert (PLUGIN_DIR / "icon.svg").is_file()
     svg_text = (PLUGIN_DIR / "icon.svg").read_text(encoding="utf-8")
     assert "<svg" in svg_text and "currentColor" in svg_text
@@ -1125,7 +1143,7 @@ def test_webui_api_endpoints_and_settings_hot_reload():
             )
 
             status = await plugin.api_status()
-            assert status["version"] == "1.1.0"
+            assert status["version"] == "1.2.0"
             assert status["summary"]["active_sessions"] == 1
             assert status["summary"]["avg_cache_hit_rate"] == 85.0
             assert status["summary"]["usage_cache_read_total"] == 8500
@@ -1150,22 +1168,28 @@ def test_webui_api_endpoints_and_settings_hot_reload():
             assert ok_br["ok"] is True
             assert plugin.patches.health()[0]["consecutive_failures"] == 0
 
-            # Settings API: switch effort, thresholds, and custom lists without clobbering untouched fields
+            # Settings API: switch effort, thresholds (including 0=unlimited), and custom lists without clobbering untouched fields
             bad_eff = await plugin.api_settings({"thinking_effort": "ultra_mega"})
             assert bad_eff["ok"] is False
             ok_set = await plugin.api_settings(
                 {
                     "thinking_effort": "low",
-                    "max_cached_turns": 40,
-                    "max_ledger_chars": 220000,
+                    "max_cached_turns": 0,
+                    "idle_reset_seconds": 0,
+                    "max_ledger_chars": 0,
+                    "max_media_mb": 0,
+                    "reset_on_ksm_summary": False,
                     "extra_provider_keywords": "magpie-agy, custom-route",
                     "debug_log": True,
                 }
             )
             assert ok_set["ok"] is True and ok_set["persisted"] is True
             assert ok_set["settings"]["thinking_effort"] == "low"
-            assert ok_set["settings"]["max_cached_turns"] == 40
-            assert ok_set["settings"]["max_ledger_chars"] == 220000
+            assert ok_set["settings"]["max_cached_turns"] == 0
+            assert ok_set["settings"]["idle_reset_seconds"] == 0
+            assert ok_set["settings"]["max_ledger_chars"] == 0
+            assert ok_set["settings"]["max_media_mb"] == 0
+            assert ok_set["settings"]["reset_on_ksm_summary"] is False
             assert ok_set["settings"]["extra_provider_keywords"] == ["magpie-agy", "custom-route"]
             assert ok_set["settings"]["debug_log"] is True
             # Untouched fields inside both touched and untouched sections survived!
@@ -1186,6 +1210,275 @@ def test_webui_api_endpoints_and_settings_hot_reload():
         finally:
             await plugin.terminate()
             plugin_main_mod._RELOAD_HANDOFF = None
+
+    asyncio.run(_run())
+
+
+def test_unlimited_defaults_and_context_overflow_self_healing():
+    """Verify v1.2.0 unlimited defaults (all caps 0) and automatic self-healing on real overflow."""
+    defaults = PluginSettings.from_raw({})
+    assert defaults.idle_reset_seconds == 0
+    assert defaults.max_cached_turns == 0
+    assert defaults.max_ledger_chars == 0
+    assert defaults.max_media_mb == 0
+    assert defaults.max_media_bytes == 0
+    assert defaults.reset_on_ksm_summary is False
+
+    ledger = ACPSessionLedger()
+    key = ("qq:dm:unlimited", "prov", "http://127.0.0.1:3425")
+    sys_msg = {"role": "system", "content": "sys"}
+    hist: list[dict] = []
+
+    # 35 turns with 1-hour idle gaps and large payloads all remain warm_hit!
+    for turn in range(1, 36):
+        user_msg = {"role": "user", "content": f"turn {turn} " + ("x" * 6000)}
+        plan = ledger.prepare(
+            key=key,
+            sid="qq:dm:unlimited",
+            turn_id=f"u{turn}",
+            resolved_messages=[sys_msg] + hist + [user_msg],
+            settings=defaults,
+            now=1000.0 + turn * 3600.0,
+        )
+        if turn == 1:
+            assert plan.mode == "cold_start"
+        else:
+            assert plan.mode == "warm_hit", f"unexpected reset at turn {turn}: {plan.reset_reason}"
+        reply = f"<msg><text>ok {turn}</text></msg>"
+        ledger.commit(plan, assistant_text=reply, now=1001.0 + turn * 3600.0)
+        hist.extend([user_msg, {"role": "assistant", "content": reply}])
+        hist = hist[-10:]
+
+    # Transient 429 / network timeout on warm_hit must NOT discard the warm ledger
+    p_retry = ledger.prepare(
+        key=key,
+        sid="qq:dm:unlimited",
+        turn_id="u36",
+        resolved_messages=[sys_msg] + hist + [{"role": "user", "content": "ping"}],
+        settings=defaults,
+        now=200000.0,
+    )
+    assert p_retry.mode == "warm_hit"
+    ledger.abort(p_retry, RuntimeError("429 Too Many Requests: rate limit exceeded"))
+
+    p_after_429 = ledger.prepare(
+        key=key,
+        sid="qq:dm:unlimited",
+        turn_id="u36b",
+        resolved_messages=[sys_msg] + hist + [{"role": "user", "content": "ping"}],
+        settings=defaults,
+        now=200005.0,
+    )
+    assert p_after_429.mode == "warm_hit"
+
+    # Real upstream context-overflow / 413 error (including wrapped __cause__) MUST self-heal
+    class _Status413Error(Exception):
+        status_code = 413
+
+    try:
+        try:
+            raise _Status413Error("body too big")
+        except _Status413Error as inner:
+            raise RuntimeError("provider error") from inner
+    except RuntimeError as wrapped_413:
+        ledger.abort(p_after_429, wrapped_413)
+    p_healed = ledger.prepare(
+        key=key,
+        sid="qq:dm:unlimited",
+        turn_id="u37",
+        resolved_messages=[sys_msg] + hist + [{"role": "user", "content": "recover"}],
+        settings=defaults,
+        now=200010.0,
+    )
+    assert p_healed.mode == "cold_start"
+    assert p_healed.reset_reason == "context_overflow"
+
+
+def test_v120_one_time_config_migration():
+    """Verify strictly one-time migration of legacy v1.0/v1.1 caps without clobbering future edits."""
+    import tempfile
+    from plugins.kira_magpie_acp_cache.config_migrations import (
+        marker_applied,
+        run_v120_migration,
+    )
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir)
+            update_calls: list[dict] = []
+
+            class _FakeLogger:
+                def info(self, *_a, **_kw):
+                    pass
+
+                def warning(self, *_a, **_kw):
+                    pass
+
+            class _FakeMgr:
+                def __init__(self, cfg, fail_update: bool = False):
+                    self.plugin_configs = {"kira_magpie_acp_cache": copy.deepcopy(cfg)}
+                    self.plugin_instances = {}
+                    self.fail_update = fail_update
+
+                def is_plugin_enabled(self, _pid):
+                    return True
+
+                def get_plugin_config(self, pid):
+                    return copy.deepcopy(self.plugin_configs[pid])
+
+                async def update_plugin_config(self, pid, patch_cfg):
+                    if self.fail_update:
+                        raise IOError("disk full")
+                    update_calls.append(copy.deepcopy(patch_cfg))
+                    for k, v in patch_cfg.items():
+                        self.plugin_configs[pid][k] = copy.deepcopy(v)
+                    return copy.deepcopy(self.plugin_configs[pid])
+
+            legacy_cfg = {
+                "section_general": {"enabled": True, "model_prefixes": ["agy-cli/", "my-acp/"]},
+                "section_thinking": {"thinking_effort": "low"},
+                "section_ledger": {
+                    "enable_ledger": True,
+                    "max_cached_turns": 25,
+                    "idle_reset_seconds": 300,
+                    "max_ledger_chars": 180000,
+                    "max_media_mb": 8,
+                    "ksm_delta_sync": True,
+                    "ksm_delta_max_items": 20,
+                    "sync_reply_message_ids": True,
+                },
+            }
+
+            # 1. Failed update rolls back marker so next load retries
+            mgr_fail = _FakeMgr(legacy_cfg, fail_update=True)
+            plug_fail = SimpleNamespace(ctx=SimpleNamespace(plugin_mgr=mgr_fail), plugin_cfg=legacy_cfg)
+            mgr_fail.plugin_instances["kira_magpie_acp_cache"] = plug_fail
+            res_err = await run_v120_migration(plug_fail, "kira_magpie_acp_cache", data_dir, _FakeLogger())
+            assert res_err == "error"
+            assert not marker_applied(data_dir)
+
+            # 2. Successful one-time migration sets all 4 caps to 0 + reset_on_ksm_summary=False
+            mgr = _FakeMgr(legacy_cfg)
+            plug = SimpleNamespace(ctx=SimpleNamespace(plugin_mgr=mgr), plugin_cfg=legacy_cfg)
+            mgr.plugin_instances["kira_magpie_acp_cache"] = plug
+            res1 = await run_v120_migration(plug, "kira_magpie_acp_cache", data_dir, _FakeLogger())
+            assert res1 == "migrated"
+            assert marker_applied(data_dir)
+            assert len(update_calls) == 1
+            migrated_ledger = mgr.plugin_configs["kira_magpie_acp_cache"]["section_ledger"]
+            assert migrated_ledger["idle_reset_seconds"] == 0
+            assert migrated_ledger["max_cached_turns"] == 0
+            assert migrated_ledger["max_ledger_chars"] == 0
+            assert migrated_ledger["max_media_mb"] == 0
+            assert migrated_ledger["reset_on_ksm_summary"] is False
+            # Untouched settings preserved intact!
+            assert migrated_ledger["ksm_delta_max_items"] == 20
+            assert mgr.plugin_configs["kira_magpie_acp_cache"]["section_thinking"]["thinking_effort"] == "low"
+            assert mgr.plugin_configs["kira_magpie_acp_cache"]["section_general"]["model_prefixes"] == [
+                "agy-cli/",
+                "my-acp/",
+            ]
+
+            # 3. User later manually sets custom values -> subsequent run MUST skip and never overwrite
+            mgr.plugin_configs["kira_magpie_acp_cache"]["section_ledger"]["idle_reset_seconds"] = 900
+            res2 = await run_v120_migration(plug, "kira_magpie_acp_cache", data_dir, _FakeLogger())
+            assert res2 == "skip"
+            assert mgr.plugin_configs["kira_magpie_acp_cache"]["section_ledger"]["idle_reset_seconds"] == 900
+            assert len(update_calls) == 1
+
+            # 4. Fresh install (already 0/False) only marks without triggering update_plugin_config reload
+            fresh_dir = Path(tmpdir) / "fresh"
+            fresh_cfg = {
+                "section_ledger": {
+                    "idle_reset_seconds": 0,
+                    "max_cached_turns": 0,
+                    "max_ledger_chars": 0,
+                    "max_media_mb": 0,
+                    "reset_on_ksm_summary": False,
+                }
+            }
+            mgr_fresh = _FakeMgr(fresh_cfg)
+            plug_fresh = SimpleNamespace(ctx=SimpleNamespace(plugin_mgr=mgr_fresh), plugin_cfg=fresh_cfg)
+            mgr_fresh.plugin_instances["kira_magpie_acp_cache"] = plug_fresh
+            res3 = await run_v120_migration(plug_fresh, "kira_magpie_acp_cache", fresh_dir, _FakeLogger())
+            assert res3 == "marked"
+            assert marker_applied(fresh_dir)
+            assert len(update_calls) == 1
+
+            # 5. End-to-end real deferred _migration_task hot-reload:
+            # update_plugin_config() calls old.terminate() -> new.initialize() INSIDE
+            # the running _migration_task; terminate() must NOT self-cancel it!
+            e2e_dir = Path(tmpdir) / "e2e_reload"
+            plugin_main_mod._RELOAD_HANDOFF = None
+            reloaded_insts: list[MagpieACPCachePlugin] = []
+
+            class _RealReloadMgr:
+                def __init__(self, cfg):
+                    self.plugin_configs = {"kira_magpie_acp_cache": copy.deepcopy(cfg)}
+                    self.plugin_instances = {}
+                    self.plugin_data_dir = e2e_dir
+
+                def is_plugin_enabled(self, _pid):
+                    return True
+
+                def get_plugin_config(self, pid):
+                    return copy.deepcopy(self.plugin_configs[pid])
+
+                async def update_plugin_config(self, pid, patch_cfg):
+                    for k, v in patch_cfg.items():
+                        self.plugin_configs[pid][k] = copy.deepcopy(v)
+                    old = self.plugin_instances.get(pid)
+                    if old is not None:
+                        await old.terminate()
+                    new_inst = MagpieACPCachePlugin(old.ctx, copy.deepcopy(self.plugin_configs[pid]))
+                    self.plugin_instances[pid] = new_inst
+                    await new_inst.initialize()
+                    reloaded_insts.append(new_inst)
+                    return copy.deepcopy(self.plugin_configs[pid])
+
+            rmgr = _RealReloadMgr(legacy_cfg)
+            rctx = SimpleNamespace(
+                event_bus=None,
+                plugin_mgr=rmgr,
+                get_plugin_data_dir=lambda: e2e_dir,
+            )
+            orig_delay = plugin_main_mod.MIGRATION_DELAY_S
+            plugin_main_mod.MIGRATION_DELAY_S = 0.01
+            p_old = MagpieACPCachePlugin(rctx, copy.deepcopy(legacy_cfg))
+            rmgr.plugin_instances["kira_magpie_acp_cache"] = p_old
+            try:
+                await p_old.initialize()
+                # Seed 1 warm session before migration fires so we verify zero cache loss!
+                k_warm = ("qq:dm:warm_mig", "prov", "http://127.0.0.1:3425")
+                pl = p_old.ledger.prepare(
+                    key=k_warm,
+                    sid="qq:dm:warm_mig",
+                    turn_id="tm1",
+                    resolved_messages=[
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "hello"},
+                    ],
+                    settings=p_old.settings,
+                )
+                p_old.ledger.commit(pl, assistant_text="<msg><text>hi</text></msg>")
+                assert p_old._migration_task is not None
+                await p_old._migration_task
+                assert len(reloaded_insts) == 1
+                p_new = reloaded_insts[0]
+                assert not p_new._terminated
+                assert p_new.settings.idle_reset_seconds == 0
+                assert p_new.settings.max_cached_turns == 0
+                assert p_new.settings.max_ledger_chars == 0
+                assert p_new.settings.max_media_mb == 0
+                assert p_new.settings.reset_on_ksm_summary is False
+                assert p_new.ledger.summary()["active_sessions"] == 1
+                assert p_new._migration_task is None  # Marker prevented loop!
+            finally:
+                plugin_main_mod.MIGRATION_DELAY_S = orig_delay
+                cur = rmgr.plugin_instances.get("kira_magpie_acp_cache")
+                if cur is not None and not cur._terminated:
+                    await cur.terminate()
+                plugin_main_mod._RELOAD_HANDOFF = None
 
     asyncio.run(_run())
 

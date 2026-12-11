@@ -9,6 +9,7 @@ and KiraAI_token_stats_plugin.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import time
 import uuid
@@ -21,6 +22,7 @@ from core.plugin import BasePlugin, PageMenu, PluginPage, Priority, logger, on, 
 from core.provider.llm_model import LLMRequest, LLMResponse
 from core.utils.media_refs import resolve_media_references
 
+from .config_migrations import MIGRATION_DELAY_S, marker_applied, run_v120_migration
 from .ledger import ACPSessionLedger, TurnPlan, message_fingerprint
 from .matcher import (
     VALID_EFFORTS,
@@ -37,7 +39,7 @@ from .patches import CircuitBreaker, PatchRegistry, install_patch
 from .stream_usage import stream_anthropic_with_merged_usage
 
 PLUGIN_ID = "kira_magpie_acp_cache"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 _CTX_ATTR = "_kira_magpie_acp_ctx"
 _RELOAD_HANDOFF_TTL = 15.0
 _RELOAD_HANDOFF: tuple[float, ACPSessionLedger] | None = None
@@ -53,6 +55,33 @@ class MagpieACPCachePlugin(BasePlugin):
         self.patches = PatchRegistry()
         self._terminated = False
         self._session_deleted_handler = None
+        self._migration_task: asyncio.Task[Any] | None = None
+
+    def _resolve_data_dir(self) -> Path | None:
+        getter = getattr(self.ctx, "get_plugin_data_dir", None)
+        if callable(getter):
+            try:
+                p = getter()
+                if p is not None:
+                    return Path(p)
+            except Exception:
+                pass
+        mgr = getattr(self.ctx, "plugin_mgr", None)
+        base = getattr(mgr, "plugin_data_dir", None) if mgr is not None else None
+        if base is not None:
+            return Path(base) / PLUGIN_ID
+        return None
+
+    async def _run_deferred_migration(self, data_dir: Path) -> None:
+        try:
+            await asyncio.sleep(MIGRATION_DELAY_S)
+            if self._terminated:
+                return
+            await run_v120_migration(self, PLUGIN_ID, data_dir, logger)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.debug("[magpie-acp-cache] deferred migration skipped: %s", exc)
 
     async def initialize(self) -> None:
         global _RELOAD_HANDOFF
@@ -76,9 +105,24 @@ class MagpieACPCachePlugin(BasePlugin):
 
         self._install_patches()
         self._subscribe_session_events()
+
+        # Schedule strictly one-time v1.2.0 config migration outside initialize()
+        # so update_plugin_config() never re-enters init_plugin().
+        data_dir = self._resolve_data_dir()
+        if (
+            data_dir is not None
+            and getattr(self.ctx, "plugin_mgr", None) is not None
+            and not marker_applied(data_dir)
+        ):
+            if self._migration_task is not None and not self._migration_task.done():
+                self._migration_task.cancel()
+            self._migration_task = asyncio.create_task(
+                self._run_deferred_migration(data_dir)
+            )
+
         logger.info(
             "[magpie-acp-cache] initialized (enabled=%s, auto_detect=%s, effort=%s, "
-            "ledger=%s, restored=%d, max_turns=%d, idle_reset=%ds, ksm_delta=%s)",
+            "ledger=%s, restored=%d, max_turns=%d, idle_reset=%ds, ksm_delta=%s, ksm_reset=%s)",
             self.settings.enabled,
             self.settings.auto_detect,
             self.settings.thinking_effort,
@@ -87,11 +131,16 @@ class MagpieACPCachePlugin(BasePlugin):
             self.settings.max_cached_turns,
             self.settings.idle_reset_seconds,
             self.settings.ksm_delta_sync,
+            self.settings.reset_on_ksm_summary,
         )
 
     async def terminate(self) -> None:
         global _RELOAD_HANDOFF
         self._terminated = True
+        task = self._migration_task
+        self._migration_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
         self._unsubscribe_session_events()
         self.patches.uninstall_all()
         active = self.ledger.summary()["active_sessions"]
@@ -465,9 +514,9 @@ class MagpieACPCachePlugin(BasePlugin):
                     output_tokens=final_usage.get("output_tokens") if final_usage else None,
                     status="ok",
                 )
-            except BaseException:
+            except BaseException as exc:
                 if plan is not None:
-                    plugin.ledger.abort(plan)
+                    plugin.ledger.abort(plan, exc)
                 plugin._record_request_event(
                     client=client_self,
                     plan=plan,
@@ -519,7 +568,7 @@ class MagpieACPCachePlugin(BasePlugin):
                     response = await sdk_client.messages.create(**body)
             except AnthropicError as exc:
                 if plan is not None:
-                    plugin.ledger.abort(plan)
+                    plugin.ledger.abort(plan, exc)
                 plugin._record_request_event(
                     client=client_self,
                     plan=plan,
@@ -528,9 +577,9 @@ class MagpieACPCachePlugin(BasePlugin):
                     status="error",
                 )
                 raise ProviderAPIError(str(exc)) from exc
-            except BaseException:
+            except BaseException as exc:
                 if plan is not None:
-                    plugin.ledger.abort(plan)
+                    plugin.ledger.abort(plan, exc)
                 plugin._record_request_event(
                     client=client_self,
                     plan=plan,
@@ -544,12 +593,16 @@ class MagpieACPCachePlugin(BasePlugin):
             resp = client_self._parse_response(response.to_dict(), elapsed)
             breaker.record_ok()
             plugin.ledger.record_usage(resp.input_tokens, resp.cached_tokens)
-            if plan is not None and resp.status != "error":
-                plugin.ledger.commit(
-                    plan,
-                    assistant_text=resp.text_response or "",
-                    tool_calls=resp.tool_calls or None,
-                )
+            if plan is not None:
+                if resp.status != "error":
+                    plugin.ledger.commit(
+                        plan,
+                        assistant_text=resp.text_response or "",
+                        tool_calls=resp.tool_calls or None,
+                    )
+                else:
+                    err_info = getattr(resp, "error_message", None) or resp.text_response
+                    plugin.ledger.abort(plan, err_info)
             plugin._record_request_event(
                 client=client_self,
                 plan=plan,
@@ -663,9 +716,9 @@ class MagpieACPCachePlugin(BasePlugin):
                     output_tokens=final_usage.get("output_tokens") if final_usage else None,
                     status="ok",
                 )
-            except BaseException:
+            except BaseException as exc:
                 if plan is not None:
-                    plugin.ledger.abort(plan)
+                    plugin.ledger.abort(plan, exc)
                 plugin._record_request_event(
                     client=client_self,
                     plan=plan,
@@ -711,9 +764,9 @@ class MagpieACPCachePlugin(BasePlugin):
 
             try:
                 resp = await original(client_self, wire_req, **call_kwargs)
-            except BaseException:
+            except BaseException as exc:
                 if plan is not None:
-                    plugin.ledger.abort(plan)
+                    plugin.ledger.abort(plan, exc)
                 plugin._record_request_event(
                     client=client_self,
                     plan=plan,
@@ -725,12 +778,16 @@ class MagpieACPCachePlugin(BasePlugin):
 
             breaker.record_ok()
             plugin.ledger.record_usage(resp.input_tokens, resp.cached_tokens)
-            if plan is not None and resp.status != "error":
-                plugin.ledger.commit(
-                    plan,
-                    assistant_text=resp.text_response or "",
-                    tool_calls=resp.tool_calls or None,
-                )
+            if plan is not None:
+                if resp.status != "error":
+                    plugin.ledger.commit(
+                        plan,
+                        assistant_text=resp.text_response or "",
+                        tool_calls=resp.tool_calls or None,
+                    )
+                else:
+                    err_info = getattr(resp, "error_message", None) or resp.text_response
+                    plugin.ledger.abort(plan, err_info)
             plugin._record_request_event(
                 client=client_self,
                 plan=plan,
@@ -766,6 +823,7 @@ class MagpieACPCachePlugin(BasePlugin):
             "max_media_mb": s.max_media_mb,
             "ksm_delta_sync": s.ksm_delta_sync,
             "ksm_delta_max_items": s.ksm_delta_max_items,
+            "reset_on_ksm_summary": s.reset_on_ksm_summary,
             "sync_reply_message_ids": s.sync_reply_message_ids,
             "fix_anthropic_stream_usage": s.fix_anthropic_stream_usage,
             "debug_log": s.debug_log,
@@ -957,6 +1015,7 @@ class MagpieACPCachePlugin(BasePlugin):
                 "max_media_mb": self.settings.max_media_mb,
                 "ksm_delta_sync": self.settings.ksm_delta_sync,
                 "ksm_delta_max_items": self.settings.ksm_delta_max_items,
+                "reset_on_ksm_summary": self.settings.reset_on_ksm_summary,
                 "sync_reply_message_ids": self.settings.sync_reply_message_ids,
             }
         )
@@ -1008,22 +1067,28 @@ class MagpieACPCachePlugin(BasePlugin):
         if "enable_ledger" in data:
             sec_ledger["enable_ledger"] = bool(data["enable_ledger"])
             changed_sections.add("section_ledger")
-        for int_key, lo, hi in (
-            ("max_cached_turns", 2, 200),
-            ("idle_reset_seconds", 0, 86400),
-            ("max_ledger_chars", 10_000, 2_000_000),
-            ("max_media_mb", 1, 128),
-            ("ksm_delta_max_items", 1, 60),
+        for int_key, allow_zero, lo, hi in (
+            ("max_cached_turns", True, 2, 1000),
+            ("idle_reset_seconds", True, 0, 86400),
+            ("max_ledger_chars", True, 10_000, 5_000_000),
+            ("max_media_mb", True, 1, 512),
+            ("ksm_delta_max_items", False, 1, 60),
         ):
             if int_key in data:
                 try:
                     val = int(data[int_key])
                 except (TypeError, ValueError):
                     return {"ok": False, "error": f"invalid {int_key}"}
-                sec_ledger[int_key] = max(lo, min(hi, val))
+                if allow_zero and val <= 0:
+                    sec_ledger[int_key] = 0
+                else:
+                    sec_ledger[int_key] = max(lo, min(hi, val))
                 changed_sections.add("section_ledger")
         if "ksm_delta_sync" in data:
             sec_ledger["ksm_delta_sync"] = bool(data["ksm_delta_sync"])
+            changed_sections.add("section_ledger")
+        if "reset_on_ksm_summary" in data:
+            sec_ledger["reset_on_ksm_summary"] = bool(data["reset_on_ksm_summary"])
             changed_sections.add("section_ledger")
         if "sync_reply_message_ids" in data:
             sec_ledger["sync_reply_message_ids"] = bool(data["sync_reply_message_ids"])

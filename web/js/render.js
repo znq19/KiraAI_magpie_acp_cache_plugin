@@ -24,6 +24,7 @@
     incomplete_tool_turn: "工具中断恢复",
     non_user_tail: "非用户尾消息",
     step_shape_mismatch: "步进形态重建",
+    context_overflow: "上游超限自愈",
   };
 
   function el(tag, className, text) {
@@ -294,10 +295,10 @@
 
     // Advanced drawer fields (skip while user is editing)
     if (!state.advDirty) {
-      setInputValue("input-max-turns", settings.max_cached_turns ?? 25);
-      setInputValue("input-idle-seconds", settings.idle_reset_seconds ?? 300);
-      setInputValue("input-max-chars", settings.max_ledger_chars ?? 180000);
-      setInputValue("input-max-media", settings.max_media_mb ?? 8);
+      setInputValue("input-max-turns", settings.max_cached_turns ?? 0);
+      setInputValue("input-idle-seconds", settings.idle_reset_seconds ?? 0);
+      setInputValue("input-max-chars", settings.max_ledger_chars ?? 0);
+      setInputValue("input-max-media", settings.max_media_mb ?? 0);
       setInputValue("input-ksm-max", settings.ksm_delta_max_items ?? 12);
       setInputValue("input-prefixes", (settings.model_prefixes || []).join(", "));
       setInputValue("input-extra-kw", (settings.extra_provider_keywords || []).join(", "));
@@ -336,7 +337,7 @@
       return;
     }
 
-    const maxTurns = Math.max(2, Number(settings.max_cached_turns) || 25);
+    const maxTurns = Number(settings.max_cached_turns) || 0;
     const idleLimit = Number(settings.idle_reset_seconds) || 0;
 
     sessions.forEach(function (s) {
@@ -344,23 +345,29 @@
       tr.appendChild(el("td", "mono", s.sid || "-"));
       tr.appendChild(el("td", "", s.provider || "-"));
 
-      // Turn progress meter
+      // Turn counter / optional progress meter
       const tdTurns = el("td");
-      const turnPct = Math.min(100, Math.round(((s.turn_count || 0) / maxTurns) * 100));
-      const m1 = el("div", "meter");
-      const t1 = el("div", "meter-text");
-      t1.appendChild(el("span", "mono", (s.turn_count || 0) + " / " + maxTurns + " 轮"));
-      t1.appendChild(el("span", "", (s.wire_msgs || 0) + " 条"));
-      const trk1 = el("div", "meter-track");
-      const fill1 = el("div", "meter-fill" + (turnPct >= 85 ? " warn" : ""));
-      fill1.style.width = turnPct + "%";
-      trk1.appendChild(fill1);
-      m1.appendChild(t1);
-      m1.appendChild(trk1);
-      tdTurns.appendChild(m1);
+      if (maxTurns > 0) {
+        const turnPct = Math.min(100, Math.round(((s.turn_count || 0) / maxTurns) * 100));
+        const m1 = el("div", "meter");
+        const t1 = el("div", "meter-text");
+        t1.appendChild(el("span", "mono", (s.turn_count || 0) + " / " + maxTurns + " 轮"));
+        t1.appendChild(el("span", "", (s.wire_msgs || 0) + " 条"));
+        const trk1 = el("div", "meter-track");
+        const fill1 = el("div", "meter-fill" + (turnPct >= 85 ? " warn" : ""));
+        fill1.style.width = turnPct + "%";
+        trk1.appendChild(fill1);
+        m1.appendChild(t1);
+        m1.appendChild(trk1);
+        tdTurns.appendChild(m1);
+      } else {
+        tdTurns.appendChild(
+          el("span", "mono", (s.turn_count || 0) + " 轮 · " + (s.wire_msgs || 0) + " 条")
+        );
+      }
       tr.appendChild(tdTurns);
 
-      // Idle TTL countdown meter
+      // Idle duration / optional TTL countdown meter
       const tdIdle = el("td");
       if (idleLimit > 0) {
         const idlePct = Math.min(100, Math.round(((s.idle_seconds || 0) / idleLimit) * 100));
@@ -376,7 +383,7 @@
         m2.appendChild(trk2);
         tdIdle.appendChild(m2);
       } else {
-        tdIdle.textContent = formatDuration(s.idle_seconds) + "（不限）";
+        tdIdle.appendChild(el("span", "mono", formatDuration(s.idle_seconds) + "（不限时）"));
       }
       tr.appendChild(tdIdle);
 

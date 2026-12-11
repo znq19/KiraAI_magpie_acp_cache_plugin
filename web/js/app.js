@@ -96,7 +96,7 @@
     const matched = (d.matched_models || []).filter(function (m) { return m.matched; });
     return [
       "=== KiraAI Magpie ACP Cache Diagnostics ===",
-      "Version: v" + (d.version || "1.1.0"),
+      "Version: v" + (d.version || "1.2.0"),
       "Enabled: " + Boolean(cfg.enabled) + " | Ledger: " + Boolean(cfg.enable_ledger) + " | Effort: " + (cfg.thinking_effort || "default"),
       "Avg Cache Hit: " + (s.avg_cache_hit_rate != null ? s.avg_cache_hit_rate + "%" : "N/A") +
         " | Session Reuse: " + (s.session_reuse_rate || 0) + "%",
@@ -240,10 +240,10 @@
         state.advDirty = false;
         await saveSetting(
           {
-            max_cached_turns: parseInt(getVal("input-max-turns") || "25", 10),
-            idle_reset_seconds: parseInt(getVal("input-idle-seconds") || "300", 10),
-            max_ledger_chars: parseInt(getVal("input-max-chars") || "180000", 10),
-            max_media_mb: parseInt(getVal("input-max-media") || "8", 10),
+            max_cached_turns: parseInt(getVal("input-max-turns") || "0", 10),
+            idle_reset_seconds: parseInt(getVal("input-idle-seconds") || "0", 10),
+            max_ledger_chars: parseInt(getVal("input-max-chars") || "0", 10),
+            max_media_mb: parseInt(getVal("input-max-media") || "0", 10),
             ksm_delta_max_items: parseInt(getVal("input-ksm-max") || "12", 10),
             model_prefixes: getVal("input-prefixes"),
             extra_provider_keywords: getVal("input-extra-kw"),
