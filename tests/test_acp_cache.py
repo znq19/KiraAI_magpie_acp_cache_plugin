@@ -971,7 +971,7 @@ def test_sidebar_webui_page_assets_and_bindings():
     from webui.plugin_bindings import PluginWebBindings
 
     manifest = json.loads((PLUGIN_DIR / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.2.0"
+    assert manifest["version"] == "1.2.1"
     assert (PLUGIN_DIR / "icon.svg").is_file()
     svg_text = (PLUGIN_DIR / "icon.svg").read_text(encoding="utf-8")
     assert "<svg" in svg_text and "currentColor" in svg_text
@@ -1143,7 +1143,7 @@ def test_webui_api_endpoints_and_settings_hot_reload():
             )
 
             status = await plugin.api_status()
-            assert status["version"] == "1.2.0"
+            assert status["version"] == "1.2.1"
             assert status["summary"]["active_sessions"] == 1
             assert status["summary"]["avg_cache_hit_rate"] == 85.0
             assert status["summary"]["usage_cache_read_total"] == 8500
@@ -1479,6 +1479,108 @@ def test_v120_one_time_config_migration():
                 if cur is not None and not cur._terminated:
                     await cur.terminate()
                 plugin_main_mod._RELOAD_HANDOFF = None
+
+    asyncio.run(_run())
+
+
+def test_hot_reload_with_provider_manager_bound_method_and_accelerator_proxy_cache():
+    """Reproduce exact KiraAI8 failure: ProviderManager._guard_model_call binds
+    client.chat_stream on the instance + kira_accelerator caches that client in
+    _proxy_cache across hot-reload. Verify dynamic dispatch routes old bound
+    methods to the new live plugin instance AND stale proxy entries are evicted.
+    """
+    async def _run():
+        plugin_main_mod._RELOAD_HANDOFF = None
+        captured: list[dict] = []
+
+        model_info = SimpleNamespace(
+            model_name="agy-cli/gemini-4-neon",
+            provider_name="magpie（Anthropic）",
+            provider_id="p_magpie",
+            provider_config={"base_url": "http://127.0.0.1:3425/v1", "api_key": "magpie"},
+            model_config={"max_tokens": 4096, "timeout": 120, "section_advanced": {}},
+        )
+        non_llm_proxy = SimpleNamespace(_wrapped=object())
+
+        fake_accel = SimpleNamespace(_proxy_cache={})
+        ctx = SimpleNamespace(
+            event_bus=None,
+            get_plugin_inst=lambda pid: fake_accel if pid == "kira_accelerator" else None,
+        )
+
+        p1 = MagpieACPCachePlugin(ctx, {"section_thinking": {"thinking_effort": "default"}})
+        await p1.initialize()
+
+        # Simulate ProviderManager.get_model_client() binding chat_stream as an instance attr
+        client = AnthropicCompatibleLLMClient(model_info)
+        bound_v1_stream = client.chat_stream
+
+        async def _guarded_stream(*args, **kwargs):
+            async for ch in bound_v1_stream(*args, **kwargs):
+                yield ch
+
+        client.chat_stream = _guarded_stream  # instance attribute traps bound_v1_stream!
+        fake_accel._proxy_cache[("p_magpie", "m1")] = SimpleNamespace(_wrapped=client)
+        fake_accel._proxy_cache[("other", "m2")] = non_llm_proxy
+
+        ev = SimpleNamespace(sid="qq:gm:hot_reload_proxy")
+        try:
+            # Turn 1 on p1
+            client._build_client = lambda: _FakeAsyncAnthropic(
+                captured, "<msg><text>t1</text></msg>", 0
+            )
+            req1 = LLMRequest(
+                messages=[
+                    OpenAIMessage(role="system", content="Persona"),
+                    OpenAIMessage(role="user", content="hello 1"),
+                ]
+            )
+            await p1.tag_im_request(ev, req1)
+            chunks1 = [c async for c in client.chat_stream(req1)]
+            assert chunks1[-1].is_final
+            assert p1.ledger.summary()["active_sessions"] == 1
+
+            # Hot-reload: p1 terminates, p2 initializes with thinking_effort="low"
+            await p1.terminate()
+            p2 = MagpieACPCachePlugin(ctx, {"section_thinking": {"thinking_effort": "low"}})
+            await p2.initialize()
+            try:
+                # 1. Stale Anthropic proxy was evicted from kira_accelerator._proxy_cache; unrelated kept
+                assert ("p_magpie", "m1") not in fake_accel._proxy_cache
+                assert ("other", "m2") in fake_accel._proxy_cache
+
+                # 2. EVEN calling the OLD client instance directly (bound to p1's wrapper!)
+                # MUST dynamically dispatch to p2, hit warm cache, inject p2's effort, and update p2 UI stats!
+                client._build_client = lambda: _FakeAsyncAnthropic(
+                    captured, "<msg><text>t2</text></msg>", 42000
+                )
+                req2 = LLMRequest(
+                    messages=[
+                        OpenAIMessage(role="system", content="Persona"),
+                        OpenAIMessage(role="user", content="hello 1"),
+                        OpenAIMessage(role="assistant", content='<msg message_id="1"><text>t1</text></msg>'),
+                        OpenAIMessage(role="user", content="hello 2"),
+                    ]
+                )
+                await p2.tag_im_request(ev, req2)
+                chunks2 = [c async for c in client.chat_stream(req2)]
+                assert chunks2[-1].usage["cached_tokens"] == 42000
+                assert captured[1]["extra_headers"]["X-Magpie-Effort"] == "low"
+                assert captured[1]["messages"][0] == captured[0]["messages"][0]
+
+                st = await p2.api_status()
+                assert st["summary"]["warm_hits"] == 1
+                assert st["summary"]["usage_samples"] == 2
+                assert len(st["recent_events"]) == 2
+                assert st["recent_events"][0]["hit_rate"] > 90.0
+                assert "%" in p2.widget_acp_cache_rate()
+            finally:
+                await p2.terminate()
+                plugin_main_mod._RELOAD_HANDOFF = None
+        finally:
+            if not p1._terminated:
+                await p1.terminate()
+            plugin_main_mod._RELOAD_HANDOFF = None
 
     asyncio.run(_run())
 
