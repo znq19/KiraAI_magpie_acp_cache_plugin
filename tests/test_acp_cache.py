@@ -971,7 +971,7 @@ def test_sidebar_webui_page_assets_and_bindings():
     from webui.plugin_bindings import PluginWebBindings
 
     manifest = json.loads((PLUGIN_DIR / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.2.1"
+    assert manifest["version"] == "1.2.2"
     assert (PLUGIN_DIR / "icon.svg").is_file()
     svg_text = (PLUGIN_DIR / "icon.svg").read_text(encoding="utf-8")
     assert "<svg" in svg_text and "currentColor" in svg_text
@@ -1143,7 +1143,7 @@ def test_webui_api_endpoints_and_settings_hot_reload():
             )
 
             status = await plugin.api_status()
-            assert status["version"] == "1.2.1"
+            assert status["version"] == "1.2.2"
             assert status["summary"]["active_sessions"] == 1
             assert status["summary"]["avg_cache_hit_rate"] == 85.0
             assert status["summary"]["usage_cache_read_total"] == 8500
@@ -1581,6 +1581,194 @@ def test_hot_reload_with_provider_manager_bound_method_and_accelerator_proxy_cac
             if not p1._terminated:
                 await p1.terminate()
             plugin_main_mod._RELOAD_HANDOFF = None
+
+    asyncio.run(_run())
+
+
+def test_v122_unlimited_ksm_delta_and_migration():
+    """v1.2.2: ksm_delta_max_items defaults to 0 (unlimited), positive cap still works,
+    and one-time migration upgrades legacy default 12 -> 0 without touching custom values.
+    """
+    # 1. Default settings & unlimited delta sync (>12 unseen cross-session messages all synced)
+    default_settings = PluginSettings.from_raw({})
+    assert default_settings.ksm_delta_max_items == 0
+
+    ledger = ACPSessionLedger()
+    key = ("qq:gm:delta_unlimited", "magpie", "http://127.0.0.1:3425/v1")
+    p1 = ledger.prepare(
+        key=key,
+        sid="qq:gm:delta_unlimited",
+        turn_id="t1",
+        resolved_messages=[
+            {"role": "system", "content": "Persona"},
+            {"role": "user", "content": "turn 1 msg"},
+        ],
+        settings=default_settings,
+    )
+    ledger.commit(p1, assistant_text="<msg><text>reply 1</text></msg>")
+
+    unseen_18 = [
+        {"role": "user", "content": f"[source:other_group] cross msg #{i}"}
+        for i in range(1, 19)
+    ]
+    p2 = ledger.prepare(
+        key=key,
+        sid="qq:gm:delta_unlimited",
+        turn_id="t2",
+        resolved_messages=[
+            {"role": "system", "content": "Persona"},
+            {"role": "user", "content": "turn 1 msg"},
+            {"role": "assistant", "content": "<msg><text>reply 1</text></msg>"},
+            *unseen_18,
+            {"role": "user", "content": "turn 2 msg"},
+        ],
+        settings=default_settings,
+    )
+    assert p2.mode == "warm_hit"
+    assert p2.delta_count == 18
+    last_user_txt = p2.wire_messages[-1]["content"]
+    assert "cross msg #1" in last_user_txt
+    assert "cross msg #18" in last_user_txt
+
+    # 2. Explicit positive cap still keeps newest N items
+    capped_settings = PluginSettings.from_raw({"section_ledger": {"ksm_delta_max_items": 3}})
+    assert capped_settings.ksm_delta_max_items == 3
+    ledger_cap = ACPSessionLedger()
+    q1 = ledger_cap.prepare(
+        key=key,
+        sid="qq:gm:delta_unlimited",
+        turn_id="c1",
+        resolved_messages=[
+            {"role": "system", "content": "Persona"},
+            {"role": "user", "content": "turn 1 msg"},
+        ],
+        settings=capped_settings,
+    )
+    ledger_cap.commit(q1, assistant_text="<msg><text>reply 1</text></msg>")
+    q2 = ledger_cap.prepare(
+        key=key,
+        sid="qq:gm:delta_unlimited",
+        turn_id="c2",
+        resolved_messages=[
+            {"role": "system", "content": "Persona"},
+            {"role": "user", "content": "turn 1 msg"},
+            {"role": "assistant", "content": "<msg><text>reply 1</text></msg>"},
+            *unseen_18,
+            {"role": "user", "content": "turn 2 msg"},
+        ],
+        settings=capped_settings,
+    )
+    assert q2.delta_count == 3
+    cap_txt = q2.wire_messages[-1]["content"]
+    assert "cross msg #16" in cap_txt and "cross msg #18" in cap_txt
+    assert "cross msg #1\n" not in cap_txt
+
+    # 3. One-time v1.2.2 migration: 12 -> 0, custom value preserved, WebUI accepts 0
+    import tempfile
+    from plugins.kira_magpie_acp_cache.config_migrations import (
+        MIGRATION_KEY,
+        MIGRATION_KEY_V122,
+        has_pending_migrations,
+        marker_applied,
+        run_pending_migrations,
+        write_marker,
+    )
+
+    async def _run():
+
+        class _Log:
+            def info(self, *a, **kw):
+                pass
+            def warning(self, *a, **kw):
+                pass
+
+        class _Mgr:
+            def __init__(self, cfg):
+                self.plugin_configs = {"kira_magpie_acp_cache": copy.deepcopy(cfg)}
+                self.plugin_instances = {}
+                self.updates = []
+            def is_plugin_enabled(self, _pid):
+                return True
+            def get_plugin_config(self, pid):
+                return copy.deepcopy(self.plugin_configs[pid])
+            async def update_plugin_config(self, pid, patch):
+                self.updates.append(copy.deepcopy(patch))
+                for k, v in patch.items():
+                    self.plugin_configs[pid][k] = copy.deepcopy(v)
+                return copy.deepcopy(self.plugin_configs[pid])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Case A: upgrading from v1.2.1 (v1.2.0 already applied, ksm_delta_max_items=12)
+            dir_a = Path(tmpdir) / "from_v121"
+            write_marker(dir_a, migrated=True, key=MIGRATION_KEY)
+            assert has_pending_migrations(dir_a)
+            cfg_a = {
+                "section_ledger": {
+                    "idle_reset_seconds": 0,
+                    "max_cached_turns": 0,
+                    "max_ledger_chars": 0,
+                    "max_media_mb": 0,
+                    "reset_on_ksm_summary": False,
+                    "ksm_delta_max_items": 12,
+                }
+            }
+            mgr_a = _Mgr(cfg_a)
+            plug_a = SimpleNamespace(ctx=SimpleNamespace(plugin_mgr=mgr_a), plugin_cfg=cfg_a)
+            mgr_a.plugin_instances["kira_magpie_acp_cache"] = plug_a
+            res_a = await run_pending_migrations(plug_a, "kira_magpie_acp_cache", dir_a, _Log())
+            assert res_a == "migrated"
+            assert mgr_a.plugin_configs["kira_magpie_acp_cache"]["section_ledger"]["ksm_delta_max_items"] == 0
+            assert marker_applied(dir_a, MIGRATION_KEY_V122)
+            assert not has_pending_migrations(dir_a)
+
+            # Case B: user customized ksm_delta_max_items=20 -> must NOT be overwritten
+            dir_b = Path(tmpdir) / "custom_20"
+            write_marker(dir_b, migrated=True, key=MIGRATION_KEY)
+            cfg_b = {"section_ledger": {"ksm_delta_max_items": 20}}
+            mgr_b = _Mgr(cfg_b)
+            plug_b = SimpleNamespace(ctx=SimpleNamespace(plugin_mgr=mgr_b), plugin_cfg=cfg_b)
+            mgr_b.plugin_instances["kira_magpie_acp_cache"] = plug_b
+            res_b = await run_pending_migrations(plug_b, "kira_magpie_acp_cache", dir_b, _Log())
+            assert res_b == "marked"
+            assert mgr_b.plugin_configs["kira_magpie_acp_cache"]["section_ledger"]["ksm_delta_max_items"] == 20
+            assert len(mgr_b.updates) == 0
+
+            # Case C: upgrading directly from v1.0.0 -> both v1.2.0 + v1.2.2 in ONE update_plugin_config call
+            dir_c = Path(tmpdir) / "from_v100"
+            cfg_c = {
+                "section_ledger": {
+                    "idle_reset_seconds": 300,
+                    "max_cached_turns": 25,
+                    "max_ledger_chars": 180000,
+                    "max_media_mb": 8,
+                    "reset_on_ksm_summary": True,
+                    "ksm_delta_max_items": 12,
+                }
+            }
+            mgr_c = _Mgr(cfg_c)
+            plug_c = SimpleNamespace(ctx=SimpleNamespace(plugin_mgr=mgr_c), plugin_cfg=cfg_c)
+            mgr_c.plugin_instances["kira_magpie_acp_cache"] = plug_c
+            res_c = await run_pending_migrations(plug_c, "kira_magpie_acp_cache", dir_c, _Log())
+            assert res_c == "migrated"
+            assert len(mgr_c.updates) == 1
+            led_c = mgr_c.plugin_configs["kira_magpie_acp_cache"]["section_ledger"]
+            assert led_c["idle_reset_seconds"] == 0
+            assert led_c["ksm_delta_max_items"] == 0
+            assert not has_pending_migrations(dir_c)
+
+            # Case D: WebUI settings API accepts ksm_delta_max_items=0 cleanly
+            plug_ui = MagpieACPCachePlugin(
+                SimpleNamespace(event_bus=None, plugin_mgr=mgr_b),
+                copy.deepcopy(cfg_b),
+            )
+            mgr_b.plugin_instances["kira_magpie_acp_cache"] = plug_ui
+            await plug_ui.initialize()
+            try:
+                resp = await plug_ui.api_settings({"ksm_delta_max_items": 0})
+                assert resp["ok"] is True
+                assert resp["settings"]["ksm_delta_max_items"] == 0
+            finally:
+                await plug_ui.terminate()
 
     asyncio.run(_run())
 

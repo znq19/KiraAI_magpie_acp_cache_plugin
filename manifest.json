@@ -1,7 +1,7 @@
 {
   "plugin_id": "kira_magpie_acp_cache",
   "display_name": "Magpie Antigravity ACP Cache",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "author": "znq19",
   "repo": "https://github.com/znq19/KiraAI_magpie_acp_cache_plugin",
   "description": "Fixes 0% prompt cache and 30s+ cold starts when using KiraAI with Magpie's Antigravity ACP plugin (agy-cli). Keeps ACP sessions warm, fully compatible with KSM and Accelerator, with switchable thinking effort.",

@@ -22,7 +22,11 @@ from core.plugin import BasePlugin, PageMenu, PluginPage, Priority, logger, on, 
 from core.provider.llm_model import LLMRequest, LLMResponse
 from core.utils.media_refs import resolve_media_references
 
-from .config_migrations import MIGRATION_DELAY_S, marker_applied, run_v120_migration
+from .config_migrations import (
+    MIGRATION_DELAY_S,
+    has_pending_migrations,
+    run_pending_migrations,
+)
 from .ledger import ACPSessionLedger, TurnPlan, message_fingerprint
 from .matcher import (
     VALID_EFFORTS,
@@ -39,7 +43,7 @@ from .patches import CircuitBreaker, PatchRegistry, install_patch
 from .stream_usage import stream_anthropic_with_merged_usage
 
 PLUGIN_ID = "kira_magpie_acp_cache"
-PLUGIN_VERSION = "1.2.1"
+PLUGIN_VERSION = "1.2.2"
 _CTX_ATTR = "_kira_magpie_acp_ctx"
 _ACTIVE_OWNER_ATTR = "__kira_magpie_acp_active__"
 _RELOAD_HANDOFF_TTL = 15.0
@@ -106,7 +110,7 @@ class MagpieACPCachePlugin(BasePlugin):
             await asyncio.sleep(MIGRATION_DELAY_S)
             if self._terminated:
                 return
-            await run_v120_migration(self, PLUGIN_ID, data_dir, logger)
+            await run_pending_migrations(self, PLUGIN_ID, data_dir, logger)
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -136,13 +140,13 @@ class MagpieACPCachePlugin(BasePlugin):
         self._evict_stale_proxy_caches()
         self._subscribe_session_events()
 
-        # Schedule strictly one-time v1.2.0 config migration outside initialize()
+        # Schedule strictly one-time config migrations outside initialize()
         # so update_plugin_config() never re-enters init_plugin().
         data_dir = self._resolve_data_dir()
         if (
             data_dir is not None
             and getattr(self.ctx, "plugin_mgr", None) is not None
-            and not marker_applied(data_dir)
+            and has_pending_migrations(data_dir)
         ):
             if self._migration_task is not None and not self._migration_task.done():
                 self._migration_task.cancel()
@@ -1266,7 +1270,7 @@ class MagpieACPCachePlugin(BasePlugin):
             ("idle_reset_seconds", True, 0, 86400),
             ("max_ledger_chars", True, 10_000, 5_000_000),
             ("max_media_mb", True, 1, 512),
-            ("ksm_delta_max_items", False, 1, 60),
+            ("ksm_delta_max_items", True, 1, 1000),
         ):
             if int_key in data:
                 try:
