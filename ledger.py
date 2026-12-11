@@ -669,7 +669,8 @@ class ACPSessionLedger:
                 # Mark all unseen messages as seen even if capped, so older overflow never replays.
                 for fp, _ in unseen_candidates:
                     extra_seen_fps.append(fp)
-                kept = unseen_candidates[-settings.ksm_delta_max_items :]
+                limit = settings.ksm_delta_max_items
+                kept = unseen_candidates[-limit:] if limit > 0 else unseen_candidates
                 delta_lines = [line for _, line in kept]
 
         sync_parts: list[str] = []

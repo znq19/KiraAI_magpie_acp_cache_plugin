@@ -101,7 +101,7 @@
 | | `max_ledger_chars` | `0` | 账本字符上限（`0` = 不限制，依赖上游真超限时自动自愈） |
 | | `max_media_mb` | `0` | 单会话图片内存上限 MB（`0` = 不限制，遇上游 413 自动自愈） |
 | | `ksm_delta_sync` | `true` | 将 KSM 跨会话 / 偷看池新消息作为增量块同步，既保留记忆又不破缓存 |
-| | `ksm_delta_max_items` | `12` | 单轮最多同步的跨会话增量条数 |
+| | `ksm_delta_max_items` | `0` | 单轮最多同步的跨会话增量条数（`0` = 不限制，默认完整同步所有未见增量；可手动设正整数） |
 | | `reset_on_ksm_summary` | `false` | 默认关闭：KSM 后台生成 `[前情摘要]` 时不打断当前活缓存；需要时可手动开启 |
 | | `sync_reply_message_ids` | `true` | 增量告知模型上一轮回复的 `message_id`，不改写历史原文 |
 | ④ 统计与诊断 | `fix_anthropic_stream_usage` | `true` | 修复 Anthropic 流式 `message_delta` 漏读缓存计数 |
@@ -152,6 +152,10 @@ python data/plugins/kira_magpie_acp_cache/tests/test_acp_cache.py
 
 <details>
 <summary><b>更新日志 / Changelog（点击展开）</b></summary>
+
+### v1.2.2
+- **KSM 跨会话增量条数默认不设上限**：`ksm_delta_max_items` 默认值从 `12` 调整为 **`0`（不限制）**，完整同步两轮之间所有未见过的跨群/私聊/偷看新消息，避免静默截断丢信息；仍保留在高级设置与配置项中按需手动限制（`0`–`1000`）。
+- **一次性自动配置迁移**：升级到 `v1.2.2` 时，若旧配置仍为默认 `12` 则自动一次性迁移为 `0`（不限制），用户已手动自定义的其他正整数值不受影响；从 `v1.0.x` / `v1.1.x` 跨版本升级时自动合并执行全部待迁移项，只触发一次热重载。
 
 ### v1.2.1
 - **彻底修复热更新 / 配置保存 / 迁移重载后与 `kira_accelerator` 共存时 Hook 失效导致 0% 缓存与面板无统计的严重 Bug**：

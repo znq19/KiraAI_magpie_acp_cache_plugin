@@ -299,7 +299,7 @@
       setInputValue("input-idle-seconds", settings.idle_reset_seconds ?? 0);
       setInputValue("input-max-chars", settings.max_ledger_chars ?? 0);
       setInputValue("input-max-media", settings.max_media_mb ?? 0);
-      setInputValue("input-ksm-max", settings.ksm_delta_max_items ?? 12);
+      setInputValue("input-ksm-max", settings.ksm_delta_max_items ?? 0);
       setInputValue("input-prefixes", (settings.model_prefixes || []).join(", "));
       setInputValue("input-extra-kw", (settings.extra_provider_keywords || []).join(", "));
       setInputValue("input-extra-urls", (settings.extra_base_urls || []).join(", "));

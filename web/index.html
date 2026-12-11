@@ -83,7 +83,7 @@
         <div class="hero-copy">
           <div class="hero-title-row">
             <h1>Magpie 反重力 ACP 缓存中控台</h1>
-            <span id="version-badge" class="pill pill-accent">v1.2.1</span>
+            <span id="version-badge" class="pill pill-accent">v1.2.2</span>
             <span id="status-pill" class="pill pill-ok">
               <span class="pulse-dot"></span>
               <span id="status-pill-text">连接中...</span>
@@ -342,8 +342,8 @@
               <input id="input-max-media" type="number" min="0" max="512" step="1" value="0" />
             </label>
             <label class="field">
-              <span>单轮 KSM 增量条数上限</span>
-              <input id="input-ksm-max" type="number" min="1" max="60" step="1" value="12" />
+              <span>单轮 KSM 增量条数上限（0=不限制）</span>
+              <input id="input-ksm-max" type="number" min="0" max="1000" step="1" value="0" />
             </label>
           </div>
 

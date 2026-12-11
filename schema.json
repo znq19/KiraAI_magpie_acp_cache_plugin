@@ -239,13 +239,14 @@
       },
       "ksm_delta_max_items": {
         "type": "integer",
-        "name": "Max delta items per turn",
-        "default": 12,
-        "hint": "Maximum number of newly arrived cross-session/peek messages appended per turn.",
+        "name": "Max delta items per turn (0 = unlimited)",
+        "default": 0,
+        "minimum": 0,
+        "hint": "0 (default) = unlimited; syncs all unseen cross-session/peek messages without truncation. Set a positive integer to keep only the newest N items per turn.",
         "locales": {
           "zh": {
-            "name": "单轮最多同步跨会话增量条数",
-            "hint": "防止其他群突然刷屏导致单轮增量过长，优先保留最新 N 条。默认：12。"
+            "name": "单轮最多同步跨会话增量条数（0=不限制）",
+            "hint": "0（默认）= 不限制，完整同步所有未见过的跨群/私聊/偷看增量消息不截断；如需防刷屏可手动填正整数仅保留最新 N 条。"
           }
         }
       },
