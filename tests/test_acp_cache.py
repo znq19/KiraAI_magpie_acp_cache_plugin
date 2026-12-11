@@ -1,0 +1,980 @@
+"""Comprehensive unit & integration tests for kira_magpie_acp_cache.
+
+Runnable with either `pytest` or directly via `python tests/test_acp_cache.py`
+from the KiraAI root directory.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import builtins
+import copy
+import hashlib
+import json
+import os
+import sys
+import traceback
+import types
+from pathlib import Path
+from types import SimpleNamespace
+
+# Locate KiraAI root: works both when installed under <KiraAI>/data/plugins/<plugin>
+# and when run standalone from Desktop next to KiraAI3 (or via KIRAAI_ROOT env var).
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
+
+
+def _find_kiraai_root() -> Path:
+    env_root = os.environ.get("KIRAAI_ROOT")
+    if env_root and (Path(env_root) / "core").is_dir():
+        return Path(env_root)
+    candidate = PLUGIN_DIR.parent.parent.parent
+    if (candidate / "core").is_dir():
+        return candidate
+    for sibling in PLUGIN_DIR.parent.iterdir():
+        if sibling.is_dir() and (sibling / "core" / "plugin" / "manager.py").is_file():
+            return sibling
+    return candidate
+
+
+KIRAAI_ROOT = _find_kiraai_root()
+if str(KIRAAI_ROOT) not in sys.path:
+    sys.path.insert(0, str(KIRAAI_ROOT))
+if not (Path.cwd() / "data").is_dir() and (KIRAAI_ROOT / "data").is_dir():
+    os.chdir(KIRAAI_ROOT)
+
+if "plugins" not in sys.modules:
+    pkg = types.ModuleType("plugins")
+    pkg.__path__ = [str(PLUGIN_DIR.parent), str(KIRAAI_ROOT / "data" / "plugins")]
+    sys.modules["plugins"] = pkg
+
+from core.agent.message import OpenAIMessage  # noqa: E402
+from core.config.config_field import build_fields  # noqa: E402
+from core.provider.llm_model import LLMRequest, LLMResponse, LLMStreamChunk  # noqa: E402
+from core.provider.openai_compatible import OpenAICompatibleLLMClient  # noqa: E402
+from core.provider.src.anthropic.model_clients import (  # noqa: E402
+    AnthropicCompatibleLLMClient,
+)
+from plugins.kira_magpie_acp_cache import main as plugin_main_mod  # noqa: E402
+from plugins.kira_magpie_acp_cache.ledger import (  # noqa: E402
+    ACPSessionLedger,
+    KSM_SUMMARY_MARKER,
+    MAX_ACTIVE_LEDGERS,
+    message_fingerprint,
+)
+from plugins.kira_magpie_acp_cache.main import MagpieACPCachePlugin  # noqa: E402
+from plugins.kira_magpie_acp_cache.matcher import (  # noqa: E402
+    PluginSettings,
+    apply_anthropic_effort,
+    apply_openai_effort,
+    is_target_client,
+    resolve_target_effort,
+)
+from plugins.kira_magpie_acp_cache.stream_usage import (  # noqa: E402
+    merge_anthropic_usage,
+)
+
+
+def _sim_agy_conv_key(wire_messages: list[dict]) -> str:
+    """Mirror opencode-agy-cli-auth's conversationKey invariant (system + messages[0])."""
+    sys_text = "\n".join(m["content"] for m in wire_messages if m["role"] == "system")
+    conv = [m for m in wire_messages if m["role"] != "system"]
+    first = json.dumps(conv[0], ensure_ascii=False, sort_keys=True) if conv else ""
+    return hashlib.sha256(f"{sys_text}\n===\n{first}".encode("utf-8")).hexdigest()[:12]
+
+
+def _sim_agy_matches_history(expected_conv: list[dict], incoming_conv: list[dict]) -> bool:
+    """Mirror opencode-agy-cli-auth's strict exact prefix match (sameHistory)."""
+    if len(incoming_conv) < len(expected_conv):
+        return False
+    return incoming_conv[: len(expected_conv)] == expected_conv
+
+
+# ── 1. Manifest & Schema Validation ─────────────────────────────────
+
+
+def test_manifest_and_schema_valid():
+    manifest = json.loads((PLUGIN_DIR / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["plugin_id"] == "kira_magpie_acp_cache"
+    assert manifest["author"] == "znq19"
+    assert "zh" in manifest["locales"] and "en" in manifest["locales"]
+
+    schema = json.loads((PLUGIN_DIR / "schema.json").read_text(encoding="utf-8"))
+    fields = build_fields(schema)
+    assert len(fields) >= 5
+    defaults = {}
+    for sec_key, sec_def in schema.items():
+        if sec_def.get("type") == "section":
+            defaults[sec_key] = {
+                k: v.get("default") for k, v in (sec_def.get("fields") or {}).items()
+            }
+    settings = PluginSettings.from_raw(defaults)
+    assert settings.enabled is True
+    assert settings.auto_detect is True
+    assert settings.thinking_effort == "default"
+    assert settings.ksm_delta_sync is True
+
+
+# ── 2. Matcher & Effort Control ─────────────────────────────────────
+
+
+def _fake_client(
+    model_name: str,
+    provider_name: str = "magpie",
+    base_url: str = "http://127.0.0.1:3425",
+):
+    model = SimpleNamespace(
+        model_name=model_name,
+        provider_name=provider_name,
+        provider_id="prov_1",
+        provider_config={"base_url": base_url, "api_key": "magpie"},
+        model_config={"max_tokens": 4096, "timeout": 120, "section_advanced": {}},
+    )
+    return SimpleNamespace(model=model)
+
+
+def test_matcher_auto_detection_and_exclusions():
+    settings = PluginSettings()
+    assert is_target_client(_fake_client("agy-cli/gemini-4-hydrogen", "任意名称"), settings)
+    assert is_target_client(_fake_client("AGY-CLI/gemini-4-neon", "custom"), settings)
+    assert is_target_client(_fake_client("antigravity-acp/claude-sonnet"), settings)
+    assert not is_target_client(
+        _fake_client("deepseek-chat", "deepseek官方", "https://api.deepseek.com/v1"),
+        settings,
+    )
+    assert not is_target_client(
+        _fake_client("claude-sonnet-4-6", "relay-demo", "https://api.example.com/v1"),
+        settings,
+    )
+
+    custom_settings = PluginSettings(
+        extra_provider_keywords=("我的反重力",),
+        exclude_models=("image",),
+    )
+    assert is_target_client(_fake_client("fast-route", "我的反重力通道"), custom_settings)
+    assert not is_target_client(
+        _fake_client("agy-cli/gemini-3.1-flash-image", "我的反重力通道"),
+        custom_settings,
+    )
+
+
+def test_effort_injection_default_vs_explicit():
+    assert resolve_target_effort(PluginSettings(thinking_effort="default"), is_im=True) == ""
+    assert resolve_target_effort(PluginSettings(thinking_effort="low"), is_im=True) == "low"
+    assert resolve_target_effort(PluginSettings(thinking_effort="low"), is_im=False) == ""
+    assert (
+        resolve_target_effort(
+            PluginSettings(thinking_effort="medium", apply_effort_to_non_im=True),
+            is_im=False,
+        )
+        == "medium"
+    )
+
+    base_body = {"model": "agy-cli/gemini-4-hydrogen", "max_tokens": 4096, "messages": []}
+    assert apply_anthropic_effort(base_body, "default") == base_body
+
+    low_body = apply_anthropic_effort(base_body, "low")
+    assert low_body["extra_headers"]["X-Magpie-Effort"] == "low"
+    assert low_body["extra_body"]["thinking"] == {"type": "adaptive"}
+    assert low_body["extra_body"]["output_config"]["effort"] == "low"
+
+    disabled_body = dict(base_body, thinking={"type": "disabled"})
+    med_body = apply_anthropic_effort(disabled_body, "medium")
+    assert "thinking" not in med_body
+    assert med_body["extra_body"]["thinking"] == {"type": "adaptive"}
+    assert med_body["extra_body"]["output_config"]["effort"] == "medium"
+
+    oai = apply_openai_effort({}, "low", base_extra_body={"custom_flag": True})
+    assert oai["extra_headers"]["X-Magpie-Effort"] == "low"
+    assert oai["extra_body"] == {"custom_flag": True, "reasoning_effort": "low"}
+
+
+# ── 3. Ledger: Sliding Window + <system_reminder> + add_message_ids ─
+
+
+def test_ledger_beats_sliding_window_reminder_and_message_ids():
+    ledger = ACPSessionLedger()
+    settings = PluginSettings(max_cached_turns=25, idle_reset_seconds=300)
+    key = ("qq:dm:100001", "prov_magpie", "http://127.0.0.1:3425")
+    sys_msg = {"role": "system", "content": "You are TestBot. Anchor: qq:dm:100001"}
+
+    db_history: list[dict] = [
+        {"role": "user", "content": f"[Dec 11 13:0{i}] [message_id: {100+i}] old msg {i}"}
+        if j == 0
+        else {
+            "role": "assistant",
+            "content": f'<msg message_id="{200+i}"><text>old reply {i}</text></msg>',
+        }
+        for i in range(9)
+        for j in (0, 1)
+    ]
+
+    expected_agy_conv: list[dict] | None = None
+    first_conv_key: str | None = None
+
+    for turn in range(1, 16):
+        user_plain = f"[Dec 11 14:{turn:02d}] [message_id: {1000+turn}] hello turn {turn}"
+        user_with_reminder = (
+            f"<system_reminder>\nCurrent time: 14:{turn:02d}\nMemory: fact {turn}\n</system_reminder>\n{user_plain}"
+        )
+        incoming = [sys_msg] + copy.deepcopy(db_history) + [{"role": "user", "content": user_with_reminder}]
+
+        plan = ledger.prepare(
+            key=key,
+            sid="qq:dm:100001",
+            turn_id=f"t{turn}",
+            resolved_messages=incoming,
+            settings=settings,
+            now=1000.0 + turn * 20.0,
+        )
+
+        conv_key = _sim_agy_conv_key(plan.wire_messages)
+        wire_conv = [m for m in plan.wire_messages if m["role"] != "system"]
+
+        if turn == 1:
+            assert plan.mode == "cold_start"
+            first_conv_key = conv_key
+        else:
+            assert plan.mode == "warm_hit"
+            assert conv_key == first_conv_key
+            assert expected_agy_conv is not None
+            assert _sim_agy_matches_history(expected_agy_conv, wire_conv[:-1])
+            assert str(5000 + turn - 1) in wire_conv[-1]["content"]
+
+        raw_reply = f"<msg><text>reply {turn}</text></msg>"
+        ledger.commit(plan, assistant_text=raw_reply, now=1000.0 + turn * 20.0 + 3.0)
+        expected_agy_conv = wire_conv + [{"role": "assistant", "content": raw_reply}]
+
+        db_history.append({"role": "user", "content": user_plain})
+        db_history.append(
+            {"role": "assistant", "content": f'<msg message_id="{5000+turn}"><text>reply {turn}</text></msg>'}
+        )
+        db_history = db_history[-18:]
+
+    snap = ledger.summary()
+    assert snap["cold_starts"] == 1
+    assert snap["warm_hits"] == 14
+    assert builtins.abs(snap["session_reuse_rate"] - 93.3) <= 0.2
+
+
+# ── 4. KSM Compatibility: Cross-Session Delta, Peek, Hard Reset ─────
+
+
+def test_ksm_cross_session_delta_and_hard_reset():
+    ledger = ACPSessionLedger()
+    settings = PluginSettings(ksm_delta_sync=True, sync_reply_message_ids=True)
+    key = ("qq:dm:100001", "prov_magpie", "http://127.0.0.1:3425")
+    sys_msg = {"role": "system", "content": "Persona + KSM Anchor qq:dm:100001"}
+
+    t1_in = [
+        sys_msg,
+        {"role": "user", "content": "[source: 私聊Alice] [message_id: 1] hi"},
+        {"role": "assistant", "content": "<msg><text>hello</text></msg>"},
+        {"role": "user", "content": "<system_reminder>t1</system_reminder>\n[message_id: 2] how are you"},
+    ]
+    p1 = ledger.prepare(
+        key=key, sid="qq:dm:100001", turn_id="t1", resolved_messages=t1_in, settings=settings, now=100.0
+    )
+    assert p1.mode == "cold_start"
+    ledger.commit(p1, assistant_text="<msg><text>doing great</text></msg>", now=103.0)
+    expected_after_t1 = [m for m in p1.wire_messages if m["role"] != "system"] + [
+        {"role": "assistant", "content": "<msg><text>doing great</text></msg>"}
+    ]
+
+    t2_in = [
+        sys_msg,
+        {"role": "user", "content": "[source: 私聊Alice] [message_id: 1] hi"},
+        {"role": "assistant", "content": '[source: 私聊Alice] <msg message_id="901"><text>hello</text></msg>'},
+        {"role": "user", "content": "[source: 私聊Alice] [message_id: 2] how are you"},
+        {"role": "assistant", "content": '[source: 私聊Alice] <msg message_id="902"><text>doing great</text></msg>'},
+        {"role": "user", "content": "[source: DemoGroup] [user_nickname: Bob] | 今晚开黑吗"},
+        {"role": "user", "content": "[msg_type: peek] [source: DemoGroup] [user_nickname: Carol] | 准备出发啦"},
+        {"role": "user", "content": "<system_reminder>t2</system_reminder>\n[message_id: 3] 群里刚刚说啥了"},
+    ]
+    p2 = ledger.prepare(
+        key=key, sid="qq:dm:100001", turn_id="t2", resolved_messages=t2_in, settings=settings, now=120.0
+    )
+    assert p2.mode == "warm_hit"
+    assert p2.delta_count == 2
+    assert p2.synced_msg_ids == ["902"]
+    wire_conv2 = [m for m in p2.wire_messages if m["role"] != "system"]
+    assert _sim_agy_matches_history(expected_after_t1, wire_conv2[:-1])
+    latest_text = wire_conv2[-1]["content"]
+    assert "今晚开黑吗" in latest_text
+    assert "准备出发啦" in latest_text
+    assert "902" in latest_text
+    ledger.commit(p2, assistant_text="<msg><text>群里在说开黑和准备出发</text></msg>", now=124.0)
+
+    t3_in = t2_in[:-1] + [
+        {"role": "user", "content": "[source: 私聊Alice] [message_id: 3] 群里刚刚说啥了"},
+        {"role": "assistant", "content": '<msg message_id="903"><text>群里在说开黑和准备出发</text></msg>'},
+        {"role": "user", "content": "<system_reminder>t3</system_reminder>\n[message_id: 4] 好的"},
+    ]
+    p3 = ledger.prepare(
+        key=key, sid="qq:dm:100001", turn_id="t3", resolved_messages=t3_in, settings=settings, now=140.0
+    )
+    assert p3.mode == "warm_hit"
+    assert p3.delta_count == 0
+    ledger.commit(p3, assistant_text="<msg><text>嗯哼</text></msg>", now=142.0)
+
+    # KSM hard_reset with SUMMARY_MARKER triggers clean ledger reset!
+    t4_in = [
+        sys_msg,
+        {"role": "user", "content": f"{KSM_SUMMARY_MARKER} 以下是更早对话的自动摘要：聊了开黑。"},
+        {"role": "user", "content": "<system_reminder>t4</system_reminder>\n[message_id: 5] 继续"},
+    ]
+    p4 = ledger.prepare(
+        key=key, sid="qq:dm:100001", turn_id="t4", resolved_messages=t4_in, settings=settings, now=160.0
+    )
+    assert p4.mode == "cold_start"
+    assert p4.reset_reason == "ksm_summary_reset"
+
+
+# ── 5. Tool Loop + Mid-Turn add_message_ids + Midflight Steering ────
+
+
+def test_tool_loop_and_midflight_steering():
+    ledger = ACPSessionLedger()
+    settings = PluginSettings()
+    key = ("qq:dm:1", "prov", "http://127.0.0.1:3425")
+    sys_msg = {"role": "system", "content": "sys"}
+
+    s1_in = [sys_msg, {"role": "user", "content": "check weather"}]
+    p1 = ledger.prepare(key=key, sid="qq:dm:1", turn_id="turnA", resolved_messages=s1_in, settings=settings, now=10.0)
+    raw_tool_calls = [{"id": "tc_1", "type": "function", "function": {"name": "weather", "arguments": "{}"}}]
+    ledger.commit(p1, assistant_text="<msg><text>checking...</text></msg>", tool_calls=raw_tool_calls, now=12.0)
+
+    s2_in = s1_in + [
+        {
+            "role": "assistant",
+            "content": '<msg message_id="777"><text>checking...</text></msg>',
+            "tool_calls": raw_tool_calls,
+        },
+        {"role": "tool", "tool_call_id": "tc_1", "content": "Sunny 25C"},
+        {"role": "user", "content": "[midflight] also check tomorrow"},
+    ]
+    p2 = ledger.prepare(key=key, sid="qq:dm:1", turn_id="turnA", resolved_messages=s2_in, settings=settings, now=13.0)
+    assert p2.mode == "continuation"
+    wire_conv2 = [m for m in p2.wire_messages if m["role"] != "system"]
+    assert wire_conv2[1]["content"] == "<msg><text>checking...</text></msg>"
+    assert wire_conv2[2]["role"] == "tool"
+    assert wire_conv2[3]["content"] == "[midflight] also check tomorrow"
+    ledger.commit(p2, assistant_text="<msg><text>Sunny today and tomorrow!</text></msg>", now=15.0)
+
+    s3_in = s2_in + [
+        {"role": "assistant", "content": '<msg message_id="778"><text>Sunny today and tomorrow!</text></msg>'},
+        {"role": "user", "content": "[midflight] thanks!"},
+    ]
+    p3 = ledger.prepare(key=key, sid="qq:dm:1", turn_id="turnA", resolved_messages=s3_in, settings=settings, now=16.0)
+    assert p3.mode == "continuation"
+    wire_conv3 = [m for m in p3.wire_messages if m["role"] != "system"]
+    assert wire_conv3[-2]["content"] == "<msg><text>Sunny today and tomorrow!</text></msg>"
+    assert wire_conv3[-1]["content"] == "[midflight] thanks!"
+
+
+# ── 6. Reset Boundaries & Empty Reply / Error Rollback Safety ───────
+
+
+def test_reset_boundaries_and_empty_reply_safety():
+    ledger = ACPSessionLedger()
+    settings = PluginSettings(max_cached_turns=2, idle_reset_seconds=60, max_media_mb=1)
+    key = ("qq:dm:9", "prov", "http://127.0.0.1:3425")
+    sys_msg = {"role": "system", "content": "sysA"}
+
+    p1 = ledger.prepare(
+        key=key,
+        sid="qq:dm:9",
+        turn_id="t1",
+        resolved_messages=[sys_msg, {"role": "user", "content": "u1"}],
+        settings=settings,
+        now=100.0,
+    )
+    # Empty reply must NOT commit a broken assistant turn!
+    ledger.commit(p1, assistant_text="   ", now=101.0)
+    assert ledger.summary()["active_sessions"] == 0
+
+    # Normal Turn 1
+    p1b = ledger.prepare(
+        key=key,
+        sid="qq:dm:9",
+        turn_id="t1b",
+        resolved_messages=[sys_msg, {"role": "user", "content": "u1"}],
+        settings=settings,
+        now=102.0,
+    )
+    ledger.commit(p1b, assistant_text="a1", now=103.0)
+
+    # Idle expiry resets cleanly
+    p_idle = ledger.prepare(
+        key=key,
+        sid="qq:dm:9",
+        turn_id="t2",
+        resolved_messages=[sys_msg, {"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "u2"}],
+        settings=settings,
+        now=200.0,
+    )
+    assert p_idle.mode == "cold_start" and p_idle.reset_reason == "idle_expired"
+    ledger.commit(p_idle, assistant_text="a2", now=201.0)
+
+    # Warm hit on turn 2 of new cycle
+    p_warm = ledger.prepare(
+        key=key,
+        sid="qq:dm:9",
+        turn_id="t3",
+        resolved_messages=[sys_msg, {"role": "user", "content": "u2"}, {"role": "assistant", "content": "a2"}, {"role": "user", "content": "u3"}],
+        settings=settings,
+        now=210.0,
+    )
+    assert p_warm.mode == "warm_hit"
+    ledger.commit(p_warm, assistant_text="a3", now=211.0)
+
+    # Exceeding max_cached_turns=2 resets cleanly
+    p_max = ledger.prepare(
+        key=key,
+        sid="qq:dm:9",
+        turn_id="t4",
+        resolved_messages=[sys_msg, {"role": "user", "content": "u3"}, {"role": "assistant", "content": "a3"}, {"role": "user", "content": "u4"}],
+        settings=settings,
+        now=220.0,
+    )
+    assert p_max.mode == "cold_start" and p_max.reset_reason == "max_turns"
+    ledger.commit(p_max, assistant_text="a4", now=221.0)
+
+    # System change (e.g. KSM route_hop or persona change) resets cleanly
+    p_sys = ledger.prepare(
+        key=key,
+        sid="qq:dm:9",
+        turn_id="t5",
+        resolved_messages=[{"role": "system", "content": "sysB route_hop"}, {"role": "user", "content": "u4"}, {"role": "assistant", "content": "a4"}, {"role": "user", "content": "u5"}],
+        settings=settings,
+        now=225.0,
+    )
+    assert p_sys.mode == "cold_start" and p_sys.reset_reason == "system_changed"
+
+
+# ── 7. Anthropic Streaming Usage Merge (message_delta bug fix) ──────
+
+
+def test_anthropic_usage_merge_fixes_message_delta_zero_cache():
+    in_t, out_t, cache_t = merge_anthropic_usage({"input_tokens": 0, "output_tokens": 0}, None, None, None)
+    assert (in_t, out_t, cache_t) == (0, 0, None)
+
+    in_t, out_t, cache_t = merge_anthropic_usage(
+        {"input_tokens": 3517, "cache_read_input_tokens": 43591, "output_tokens": 1573},
+        in_t,
+        out_t,
+        cache_t,
+    )
+    assert in_t == 47108
+    assert out_t == 1573
+    assert cache_t == 43591
+
+
+# ── 8. Full Plugin Integration + kira_accelerator Composition + Clean Uninstall ─
+
+
+class _FakeSDKEvent:
+    def __init__(self, data: dict):
+        self._data = data
+
+    def to_dict(self) -> dict:
+        return self._data
+
+
+class _FakeAnthropicStream:
+    def __init__(self, events: list[dict]):
+        self._events = [_FakeSDKEvent(e) for e in events]
+
+    def __aiter__(self):
+        self._it = iter(self._events)
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._it)
+        except StopIteration:
+            raise StopAsyncIteration
+
+
+class _FakeAsyncAnthropic:
+    def __init__(self, captured_bodies: list[dict], reply_text: str, cached_read: int):
+        self._captured = captured_bodies
+        self._reply = reply_text
+        self._cached = cached_read
+        self.messages = self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def create(self, **kwargs):
+        self._captured.append(copy.deepcopy(kwargs))
+        events = [
+            {"type": "message_start", "message": {"usage": {"input_tokens": 0, "output_tokens": 0}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": self._reply}},
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {
+                    "input_tokens": 3500,
+                    "cache_read_input_tokens": self._cached,
+                    "output_tokens": 80,
+                },
+            },
+            {"type": "message_stop"},
+        ]
+        return _FakeAnthropicStream(events)
+
+
+def test_plugin_end_to_end_anthropic_and_accelerator_proxy_composition():
+    async def _run():
+        orig_stream = AnthropicCompatibleLLMClient.chat_stream
+        orig_chat = AnthropicCompatibleLLMClient.chat
+        orig_oai_stream = OpenAICompatibleLLMClient.chat_stream
+        orig_oai_chat = OpenAICompatibleLLMClient.chat
+
+        class _FakeBus:
+            def __init__(self):
+                self.subs = {}
+
+            def subscribe(self, ev, fn):
+                self.subs.setdefault(ev, []).append(fn)
+
+            def unsubscribe(self, ev, fn):
+                if ev in self.subs and fn in self.subs[ev]:
+                    self.subs[ev].remove(fn)
+
+        bus = _FakeBus()
+        ctx = SimpleNamespace(event_bus=bus)
+        cfg = {
+            "section_general": {"enabled": True, "auto_detect": True},
+            "section_thinking": {"thinking_effort": "low"},
+            "section_ledger": {"enable_ledger": True, "max_cached_turns": 25},
+            "section_compat": {"fix_anthropic_stream_usage": True},
+        }
+        plugin = MagpieACPCachePlugin(ctx, cfg)
+        await plugin.initialize()
+
+        try:
+            captured: list[dict] = []
+            model_info = SimpleNamespace(
+                model_name="agy-cli/gemini-4-hydrogen",
+                provider_name="magpie（Anthropic）",
+                provider_id="p_magpie",
+                provider_config={"base_url": "http://127.0.0.1:3425", "api_key": "magpie"},
+                model_config={"max_tokens": 4096, "timeout": 120, "section_advanced": {}},
+            )
+            client = AnthropicCompatibleLLMClient(model_info)
+
+            # Compose with kira_accelerator's real LLMClientProxy + StreamEngine when installed;
+            # fall back to calling client.chat_stream directly in standalone installations.
+            try:
+                from plugins.kira_accelerator.stream_engine import LLMClientProxy, StreamEngine
+
+                proxy = LLMClientProxy(client, lambda _req: StreamEngine(force_stream=True))
+                async def _call(req):
+                    return await proxy.chat(req)
+            except ImportError:
+                async def _call(req):
+                    text_p, usage = [], None
+                    async for ch in client.chat_stream(req):
+                        if ch.delta_text:
+                            text_p.append(ch.delta_text)
+                        if ch.usage:
+                            usage = ch.usage
+                    return LLMResponse(
+                        "".join(text_p),
+                        input_tokens=(usage or {}).get("input_tokens"),
+                        output_tokens=(usage or {}).get("output_tokens"),
+                        cached_tokens=(usage or {}).get("cached_tokens"),
+                    )
+
+            # Turn 1
+            client._build_client = lambda: _FakeAsyncAnthropic(captured, "<msg><text>hi 1</text></msg>", 0)
+            req1 = LLMRequest(
+                messages=[
+                    OpenAIMessage(role="system", content="System Persona"),
+                    OpenAIMessage(role="user", content="<system_reminder>t1</system_reminder>\nhello 1"),
+                ]
+            )
+            ev = SimpleNamespace(sid="qq:dm:42")
+            await plugin.tag_im_request(ev, req1)
+
+            resp1 = await _call(req1)
+            assert resp1.text_response == "<msg><text>hi 1</text></msg>"
+            assert resp1.input_tokens == 3500
+            assert resp1.cached_tokens == 0
+            assert captured[0]["extra_headers"]["X-Magpie-Effort"] == "low"
+
+            # Turn 2 -> hits warm ledger + real 43591 cached_tokens!
+            client._build_client = lambda: _FakeAsyncAnthropic(captured, "<msg><text>hi 2</text></msg>", 43591)
+            req2 = LLMRequest(
+                messages=[
+                    OpenAIMessage(role="system", content="System Persona"),
+                    OpenAIMessage(role="user", content="hello 1"),
+                    OpenAIMessage(role="assistant", content='<msg message_id="888"><text>hi 1</text></msg>'),
+                    OpenAIMessage(role="user", content="<system_reminder>t2</system_reminder>\nhello 2"),
+                ]
+            )
+            await plugin.tag_im_request(ev, req2)
+
+            resp2 = await _call(req2)
+            assert resp2.text_response == "<msg><text>hi 2</text></msg>"
+            assert resp2.input_tokens == 47091
+            assert resp2.cached_tokens == 43591
+            assert captured[1]["messages"][0] == captured[0]["messages"][0]
+            assert captured[1]["messages"][1]["content"][0]["text"] == "<msg><text>hi 1</text></msg>"
+            # Original req2.messages never mutated (failover-safe).
+            assert req2.messages[2].content == '<msg message_id="888"><text>hi 1</text></msg>'
+
+            # Diagnostic tool and Overview widget work cleanly
+            status_text = await plugin.tool_acp_cache_control(ev, action="status")
+            assert "warm=1" in status_text and "cold=1" in status_text
+            assert "%" in plugin.widget_acp_cache_rate()
+
+            # Session deletion event cleans ledger
+            for fn in list(bus.subs.get("session_deleted", [])):
+                await fn(SimpleNamespace(payload={"session": "qq:dm:42"}))
+            assert plugin.ledger.summary()["active_sessions"] == 0
+
+            # Hot-reload second instance safely replaces first instance wrapper
+            plugin2 = MagpieACPCachePlugin(ctx, cfg)
+            await plugin2.initialize()
+            await plugin2.terminate()
+        finally:
+            await plugin.terminate()
+
+        assert AnthropicCompatibleLLMClient.chat_stream is orig_stream
+        assert AnthropicCompatibleLLMClient.chat is orig_chat
+        assert OpenAICompatibleLLMClient.chat_stream is orig_oai_stream
+        assert OpenAICompatibleLLMClient.chat is orig_oai_chat
+
+    asyncio.run(_run())
+
+
+def test_audit_regressions_xml_whitespace_aborted_tool_and_lru():
+    # 1. XML inter-tag whitespace changes from ElementTree.tostring must keep identical fingerprint
+    raw_asst = {"role": "assistant", "content": "<msg><text>A</text></msg><msg><text>B</text></msg>"}
+    persisted_asst = {
+        "role": "assistant",
+        "content": '<msg message_id="101">\n    <text>A</text>\n</msg>\n\n<msg message_id="102">\n    <text>B</text>\n</msg>',
+    }
+    assert message_fingerprint(raw_asst) == message_fingerprint(persisted_asst)
+
+    # 1b. Tool-call JSON argument whitespace differences must keep identical fingerprint
+    tc_compact = {
+        "role": "assistant",
+        "content": "checking",
+        "tool_calls": [{"id": "1", "type": "function", "function": {"name": "w", "arguments": '{"a":1,"b":2}'}}],
+    }
+    tc_spaced = {
+        "role": "assistant",
+        "content": "checking",
+        "tool_calls": [{"id": "2", "type": "function", "function": {"name": "w", "arguments": '{"b": 2, "a": 1}'}}],
+    }
+    assert message_fingerprint(tc_compact) == message_fingerprint(tc_spaced)
+
+    # 2. Aborted tool execution (no tool_result followup) must safely fall back to cold_start
+    ledger = ACPSessionLedger()
+    settings = PluginSettings()
+    key = ("qq:dm:abort_tool", "prov", "http://127.0.0.1:3425")
+    sys_msg = {"role": "system", "content": "sys"}
+    p1 = ledger.prepare(
+        key=key,
+        sid="qq:dm:abort_tool",
+        turn_id="t_abort",
+        resolved_messages=[sys_msg, {"role": "user", "content": "run tool"}],
+        settings=settings,
+        now=10.0,
+    )
+    ledger.commit(
+        p1,
+        assistant_text="calling...",
+        tool_calls=[{"id": "tc1", "type": "function", "function": {"name": "foo", "arguments": "{}"}}],
+        now=11.0,
+    )
+    # Step 2 arrives with assistant only (0 tool_results because hook aborted)
+    p2 = ledger.prepare(
+        key=key,
+        sid="qq:dm:abort_tool",
+        turn_id="t_abort",
+        resolved_messages=[
+            sys_msg,
+            {"role": "user", "content": "run tool"},
+            {"role": "assistant", "content": "calling...", "tool_calls": []},
+        ],
+        settings=settings,
+        now=12.0,
+    )
+    assert p2.mode == "cold_start" and p2.reset_reason == "step_shape_mismatch"
+
+    # 3. Lazy LRU cap bounds memory across many distinct sessions
+    ledger_lru = ACPSessionLedger()
+    for i in range(MAX_ACTIVE_LEDGERS + 10):
+        k = (f"qq:gm:{i}", "prov", "http://127.0.0.1:3425")
+        p = ledger_lru.prepare(
+            key=k,
+            sid=f"qq:gm:{i}",
+            turn_id=f"t{i}",
+            resolved_messages=[sys_msg, {"role": "user", "content": f"hi {i}"}],
+            settings=settings,
+            now=100.0 + i,
+        )
+        ledger_lru.commit(p, assistant_text=f"ok {i}", now=100.5 + i)
+    assert ledger_lru.summary()["active_sessions"] <= MAX_ACTIVE_LEDGERS
+
+
+def test_idempotent_reinitialize_no_duplicate_event_bus_handlers():
+    async def _run():
+        class _FakeBus:
+            def __init__(self):
+                self.subs = {}
+
+            def subscribe(self, ev, fn):
+                self.subs.setdefault(ev, []).append(fn)
+
+            def unsubscribe(self, ev, fn):
+                if ev in self.subs and fn in self.subs[ev]:
+                    self.subs[ev].remove(fn)
+
+        bus = _FakeBus()
+        ctx = SimpleNamespace(event_bus=bus)
+        plugin = MagpieACPCachePlugin(ctx, {})
+        try:
+            await plugin.initialize()
+            await plugin.initialize()
+            assert len(bus.subs.get("session_deleted", [])) == 1
+        finally:
+            await plugin.terminate()
+        assert len(bus.subs.get("session_deleted", [])) == 0
+
+    asyncio.run(_run())
+
+
+class _FakeAnthropicNonStreamResp:
+    def __init__(self, text: str, cached_read: int):
+        self._data = {
+            "content": [{"type": "text", "text": text}],
+            "usage": {
+                "input_tokens": 2000,
+                "cache_read_input_tokens": cached_read,
+                "output_tokens": 50,
+            },
+        }
+
+    def to_dict(self) -> dict:
+        return self._data
+
+
+class _FakeAsyncAnthropicNonStream:
+    def __init__(self, captured: list[dict], text: str, cached_read: int):
+        self._captured = captured
+        self._text = text
+        self._cached = cached_read
+        self.messages = self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def create(self, **kwargs):
+        self._captured.append(copy.deepcopy(kwargs))
+        return _FakeAnthropicNonStreamResp(self._text, self._cached)
+
+
+def test_standalone_non_stream_and_zero_cache_loss_hot_reload():
+    """Verify standalone mode (no KSM, no kira_accelerator, non-streaming chat())
+    and WebUI hot-reload (changing thinking_effort preserves warm ACP ledger!).
+    """
+    async def _run():
+        plugin_main_mod._RELOAD_HANDOFF = None
+        ctx = SimpleNamespace(event_bus=None)
+        cfg_default = {
+            "section_general": {"enabled": True, "auto_detect": True},
+            "section_thinking": {"thinking_effort": "default"},
+            "section_ledger": {"enable_ledger": True, "max_cached_turns": 25},
+        }
+        p1 = MagpieACPCachePlugin(ctx, cfg_default)
+        await p1.initialize()
+
+        captured: list[dict] = []
+        model_info = SimpleNamespace(
+            model_name="agy-cli/gemini-4-hydrogen",
+            provider_name="standalone-magpie",
+            provider_id="p_standalone",
+            provider_config={"base_url": "http://127.0.0.1:3425", "api_key": "magpie"},
+            model_config={"max_tokens": 4096, "timeout": 120, "section_advanced": {}},
+        )
+        client = AnthropicCompatibleLLMClient(model_info)
+        ev = SimpleNamespace(sid="qq:dm:standalone_99")
+
+        try:
+            # Turn 1: non-streaming chat() with default effort (no effort header injected)
+            client._build_client = lambda: _FakeAsyncAnthropicNonStream(captured, "<msg><text>hello!</text></msg>", 0)
+            req1 = LLMRequest(
+                messages=[
+                    OpenAIMessage(role="system", content="Standalone Persona"),
+                    OpenAIMessage(role="user", content="<system_reminder>t1</system_reminder>\nhi"),
+                ]
+            )
+            await p1.tag_im_request(ev, req1)
+            r1 = await client.chat(req1)
+            assert r1.text_response == "<msg><text>hello!</text></msg>"
+            assert "extra_headers" not in captured[0]
+
+            # Simulate WebUI config Save: terminate(p1) -> initialize(p2) with thinking_effort="low"
+            await p1.terminate()
+            cfg_low = copy.deepcopy(cfg_default)
+            cfg_low["section_thinking"]["thinking_effort"] = "low"
+            p2 = MagpieACPCachePlugin(ctx, cfg_low)
+            await p2.initialize()
+            try:
+                assert p2.ledger.summary()["active_sessions"] == 1
+                client._build_client = lambda: _FakeAsyncAnthropicNonStream(captured, "<msg><text>fast!</text></msg>", 35000)
+                req2 = LLMRequest(
+                    messages=[
+                        OpenAIMessage(role="system", content="Standalone Persona"),
+                        OpenAIMessage(role="user", content="hi"),
+                        OpenAIMessage(role="assistant", content='<msg message_id="555"><text>hello!</text></msg>'),
+                        OpenAIMessage(role="user", content="<system_reminder>t2</system_reminder>\nnext"),
+                    ]
+                )
+                await p2.tag_im_request(ev, req2)
+                r2 = await client.chat(req2)
+                assert r2.cached_tokens == 35000
+                # Effort switch took effect immediately AND warm cache prefix stayed byte-identical!
+                assert captured[1]["extra_headers"]["X-Magpie-Effort"] == "low"
+                assert captured[1]["messages"][0] == captured[0]["messages"][0]
+                assert p2.ledger.summary()["warm_hits"] == 1
+            finally:
+                await p2.terminate()
+                plugin_main_mod._RELOAD_HANDOFF = None
+        finally:
+            if not p1._terminated:
+                await p1.terminate()
+            plugin_main_mod._RELOAD_HANDOFF = None
+
+    asyncio.run(_run())
+
+
+def test_warm_hit_skips_disk_io_for_historical_images():
+    """Verify resolve_media_references is ONLY called on newly appended messages during warm_hit."""
+    async def _run():
+        plugin_main_mod._RELOAD_HANDOFF = None
+        ctx = SimpleNamespace(event_bus=None)
+        plugin = MagpieACPCachePlugin(ctx, {})
+        await plugin.initialize()
+
+        resolve_calls: list[int] = []
+        orig_resolve = plugin_main_mod.resolve_media_references
+
+        async def _spy_resolve(msgs):
+            lst = list(msgs)
+            resolve_calls.append(len(lst))
+            # Fake-resolve any kira_image_ref without touching disk
+            out = []
+            for m in lst:
+                d = dict(m) if isinstance(m, dict) else m.to_dict()
+                if isinstance(d.get("content"), list):
+                    d["content"] = [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                        if isinstance(p, dict) and p.get("type") == "kira_image_ref"
+                        else p
+                        for p in d["content"]
+                    ]
+                out.append(d)
+            return out
+
+        plugin_main_mod.resolve_media_references = _spy_resolve
+        try:
+            client = _fake_client("agy-cli/gemini-4-hydrogen")
+            ev = SimpleNamespace(sid="qq:dm:img_io")
+
+            # Turn 1 (cold start): resolves all 2 messages
+            req1 = LLMRequest(
+                messages=[
+                    OpenAIMessage(role="system", content="sys"),
+                    OpenAIMessage(
+                        role="user",
+                        content=[
+                            {"type": "text", "text": "look at this"},
+                            {"type": "kira_image_ref", "path": "session_media/x/1.png"},
+                        ],
+                    ),
+                ]
+            )
+            await plugin.tag_im_request(ev, req1)
+            plan1, wire1 = await plugin._prepare_wire_messages(client, req1)
+            assert plan1 is not None and plan1.mode == "cold_start"
+            assert resolve_calls == [2]
+            plugin.ledger.commit(plan1, assistant_text="<msg><text>nice pic</text></msg>")
+
+            # Turn 2 (warm hit): incoming history still carries kira_image_ref,
+            # but spy must ONLY be called with len==1 (the brand-new user message)!
+            req2 = LLMRequest(
+                messages=[
+                    OpenAIMessage(role="system", content="sys"),
+                    OpenAIMessage(
+                        role="user",
+                        content=[
+                            {"type": "text", "text": "look at this"},
+                            {"type": "kira_image_ref", "path": "session_media/x/1.png"},
+                        ],
+                    ),
+                    OpenAIMessage(role="assistant", content='<msg message_id="1"><text>nice pic</text></msg>'),
+                    OpenAIMessage(role="user", content="what color is it?"),
+                ]
+            )
+            await plugin.tag_im_request(ev, req2)
+            plan2, wire2 = await plugin._prepare_wire_messages(client, req2)
+            assert plan2 is not None and plan2.mode == "warm_hit"
+            assert plan2.delta_count == 0  # Pre-resolve kira_image_ref matched seen_fps!
+            assert resolve_calls == [2, 1]  # ZERO historical image disk I/O!
+            assert wire2[1]["content"][1]["type"] == "image_url"
+        finally:
+            plugin_main_mod.resolve_media_references = orig_resolve
+            await plugin.terminate()
+            plugin_main_mod._RELOAD_HANDOFF = None
+
+    asyncio.run(_run())
+
+
+def test_real_plugin_manager_metadata_load():
+    from core.plugin.manager import PLUGIN_CONFIG_DIR, PluginManager
+
+    cfg_path = PLUGIN_CONFIG_DIR / "kira_magpie_acp_cache.json"
+    existed_before = cfg_path.exists()
+    try:
+        pm = PluginManager()
+        pid = pm._load_plugin_meta(PLUGIN_DIR, PLUGIN_DIR.name)
+        assert pid == "kira_magpie_acp_cache"
+        info = pm.get_plugin_info(pid)
+        assert info is not None
+        assert info.author == "znq19"
+        assert info.error is None
+        assert len(pm.get_plugin_schema(pid)) >= 5
+    finally:
+        if not existed_before and cfg_path.exists():
+            cfg_path.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    passed = 0
+    failed = 0
+    for name in sorted(globals()):
+        if name.startswith("test_") and callable(globals()[name]):
+            try:
+                globals()[name]()
+                print(f"PASS  {name}")
+                passed += 1
+            except Exception:
+                print(f"FAIL  {name}")
+                traceback.print_exc()
+                failed += 1
+    print(f"\nSummary: {passed} passed, {failed} failed")
+    sys.exit(1 if failed else 0)
