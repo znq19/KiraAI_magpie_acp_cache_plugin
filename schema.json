@@ -1,0 +1,302 @@
+{
+  "info_intro": {
+    "type": "info",
+    "name": "About",
+    "hint": "Automatically optimizes KiraAI requests routed to Magpie's Antigravity ACP plugin (agy-cli/*). Keeps ACP live sessions warm via an append-only session ledger (fixing sliding-window, ephemeral <system_reminder>, add_message_ids, and KSM cross-session prefix breaks), fixes Anthropic streaming cache_read_input_tokens reporting, and provides optional thinking-effort switching. Never modifies Magpie files or KiraAI core files.",
+    "level": "info",
+    "locales": {
+      "zh": {
+        "name": "使用说明",
+        "hint": "自动识别并优化 KiraAI 经由 Magpie 反重力 ACP 插件（agy-cli/*）发起的请求。通过「严格追加会话账本」彻底解决滑动窗口、临时 <system_reminder>、回复后写入 message_id 与 KSM 跨会话穿插导致的每次重开 ACP 会话（+14s）与 0 缓存问题；同步修复 Anthropic 流式响应漏读 cache_read_input_tokens 的统计 Bug，并支持多档思考力度切换。零侵入 Magpie 与 KiraAI 核心文件，随时可热修改配置。"
+      }
+    }
+  },
+  "section_general": {
+    "type": "section",
+    "name": "1. General & Auto-Detection",
+    "collapsed": false,
+    "locales": {
+      "zh": {
+        "name": "① 总开关与自动识别"
+      }
+    },
+    "fields": {
+      "enabled": {
+        "type": "switch",
+        "name": "Enable ACP Cache Optimization",
+        "default": true,
+        "hint": "Master switch. Disable to pass all requests straight through to KiraAI's original clients.",
+        "locales": {
+          "zh": {
+            "name": "启用 ACP 缓存与会话保活",
+            "hint": "插件总开关。关闭后所有请求原样透传给 KiraAI 原生客户端。默认：开。"
+          }
+        }
+      },
+      "auto_detect": {
+        "type": "switch",
+        "name": "Auto-detect Magpie agy-cli models",
+        "default": true,
+        "hint": "Automatically match any provider whose model name starts with agy-cli/ (or configured prefixes), regardless of provider display name.",
+        "locales": {
+          "zh": {
+            "name": "自动识别 Magpie 反重力模型（推荐）",
+            "hint": "开启后自动识别所有模型名以 agy-cli/（或下方自定义前缀）开头的请求，不挑提供商名字，也不限 Anthropic/OpenAI 格式。默认：开。"
+          }
+        }
+      },
+      "model_prefixes": {
+        "type": "list",
+        "name": "Model name prefixes",
+        "default": [
+          "agy-cli/",
+          "antigravity-acp/",
+          "antigravity/"
+        ],
+        "hint": "Case-insensitive model name prefixes automatically treated as Antigravity ACP targets.",
+        "locales": {
+          "zh": {
+            "name": "自动识别的模型前缀",
+            "hint": "不区分大小写。模型名以这些前缀开头时自动启用本插件（默认含 agy-cli/、antigravity-acp/、antigravity/）。"
+          }
+        }
+      },
+      "extra_provider_keywords": {
+        "type": "list",
+        "name": "Extra provider name keywords",
+        "default": [],
+        "hint": "Optional: if you use a Magpie custom route group whose model name does not start with agy-cli/, add a keyword from your KiraAI provider name here.",
+        "locales": {
+          "zh": {
+            "name": "额外匹配：提供商名称关键词",
+            "hint": "可选。如果你在 Magpie 里配了自定义路由名（模型名不带 agy-cli/ 前缀），可在此填入 KiraAI 提供商名称里的关键词来强制纳管。"
+          }
+        }
+      },
+      "extra_base_urls": {
+        "type": "list",
+        "name": "Extra gateway Base URLs",
+        "default": [],
+        "hint": "Optional: match any provider whose Base URL starts with one of these prefixes (e.g. http://127.0.0.1:3425).",
+        "locales": {
+          "zh": {
+            "name": "额外匹配：网关 Base URL 前缀",
+            "hint": "可选。例如填 http://127.0.0.1:3425，匹配指向该 Magpie 地址的全部模型（注意：若该地址下还挂了非反重力模型，建议用模型前缀或排除项区分）。"
+          }
+        }
+      },
+      "exclude_models": {
+        "type": "list",
+        "name": "Exclude models (substring)",
+        "default": [],
+        "hint": "Models containing any of these substrings will never be touched by this plugin.",
+        "locales": {
+          "zh": {
+            "name": "排除模型（子串匹配）",
+            "hint": "模型名包含这里任一关键词时跳过本插件，原样放行。"
+          }
+        }
+      },
+      "exclude_providers": {
+        "type": "list",
+        "name": "Exclude providers (substring)",
+        "default": [],
+        "hint": "Providers whose name contains any of these substrings will be skipped.",
+        "locales": {
+          "zh": {
+            "name": "排除提供商（子串匹配）",
+            "hint": "提供商名称包含这里任一关键词时跳过本插件。"
+          }
+        }
+      }
+    }
+  },
+  "section_thinking": {
+    "type": "section",
+    "name": "2. Thinking Effort Control",
+    "collapsed": false,
+    "locales": {
+      "zh": {
+        "name": "② 思考档位切换（速度与智力平衡）"
+      }
+    },
+    "fields": {
+      "thinking_effort": {
+        "type": "string",
+        "name": "Thinking effort level",
+        "default": "default",
+        "options": [
+          "default",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "hint": "default = follow Magpie/model default without overriding. Selecting low or medium dramatically reduces latency on Gemini 4 Hydrogen (which defaults to high and thinks ~2000-3000 tokens per casual message).",
+        "locales": {
+          "zh": {
+            "name": "思考档位（实时可切）",
+            "hint": "default = 走 Magpie/模型默认不做覆盖；low / minimal 响应极快（日常闲聊推荐，可省 10–15 秒思考耗时）；medium 速度与质量均衡；high / xhigh 深度推理。改完点保存立刻生效。"
+          }
+        }
+      },
+      "apply_effort_to_non_im": {
+        "type": "switch",
+        "name": "Also apply effort to non-IM calls",
+        "default": false,
+        "hint": "When off (default), thinking_effort only applies to main IM chat turns and leaves subagent / summary / extraction calls at their own defaults.",
+        "locales": {
+          "zh": {
+            "name": "对后台/子代理调用也应用此思考档位",
+            "hint": "默认关闭：思考档位仅作用于主聊天回合，不影响子代理、摘要压缩、记忆提取等后台调用。"
+          }
+        }
+      }
+    }
+  },
+  "section_ledger": {
+    "type": "section",
+    "name": "3. ACP Session Ledger & KSM Compatibility",
+    "collapsed": false,
+    "locales": {
+      "zh": {
+        "name": "③ ACP 会话账本与 KSM 兼容策略"
+      }
+    },
+    "fields": {
+      "enable_ledger": {
+        "type": "switch",
+        "name": "Enable Append-Only Session Ledger",
+        "default": true,
+        "hint": "Core cache engine: keeps messages[0..N-1] strictly byte-identical across turns so Magpie's agy-cli reuses the live ACP process and hits 85-95%+ prompt cache.",
+        "locales": {
+          "zh": {
+            "name": "启用严格追加会话账本（核心缓存引擎）",
+            "hint": "保证每轮发给 agy-cli 的历史前缀字节级一致，避免滑动窗口、临时提示词、message_id 改写与 KSM 穿插导致重开 ACP 会话。默认：开。"
+          }
+        }
+      },
+      "max_cached_turns": {
+        "type": "integer",
+        "name": "Max cached turns per cycle",
+        "default": 25,
+        "hint": "After this many consecutive cached turns, the ledger cleanly resets to KiraAI/KSM's latest trimmed history to start a new cache cycle. Recommended: 15-40.",
+        "locales": {
+          "zh": {
+            "name": "单周期最大缓存轮数",
+            "hint": "连续命中缓存达到该轮数后，自动用 KiraAI/KSM 最新裁剪历史重置并开启下一段缓存周期，防止上下文无限膨胀。推荐 15–40，默认：25。"
+          }
+        }
+      },
+      "idle_reset_seconds": {
+        "type": "integer",
+        "name": "Idle reset timeout (seconds)",
+        "default": 300,
+        "hint": "Reset the ledger when a session has been idle longer than this (Google prompt cache TTL is ~5 min = 300s). Set 0 to disable idle reset.",
+        "locales": {
+          "zh": {
+            "name": "空闲自动重置时间（秒）",
+            "hint": "同一会话超过该秒数没说话时，下次聊天自动重置账本（对齐 Google 约 5 分钟缓存有效期）。填 0 表示不按空闲重置。默认：300。"
+          }
+        }
+      },
+      "max_ledger_chars": {
+        "type": "integer",
+        "name": "Max ledger text budget (chars)",
+        "default": 180000,
+        "hint": "Soft safety cap on accumulated conversation characters in one ledger cycle before resetting cleanly. Default: 180000.",
+        "locales": {
+          "zh": {
+            "name": "单周期账本字符上限",
+            "hint": "账本累计字符数超过此安全上限时自动重置，避免上下文过大。默认：180000。"
+          }
+        }
+      },
+      "max_media_mb": {
+        "type": "integer",
+        "name": "Max accumulated media per ledger (MB)",
+        "default": 8,
+        "hint": "Safety cap on total resolved base64 media kept in one session ledger in memory; resets cleanly on the next turn once exceeded.",
+        "locales": {
+          "zh": {
+            "name": "单会话账本图片内存上限（MB）",
+            "hint": "防止带大量原生图片的对话占用过高内存；超限时下一轮自动平滑重置。默认：8。"
+          }
+        }
+      },
+      "ksm_delta_sync": {
+        "type": "switch",
+        "name": "Sync KSM cross-session & peek updates as delta",
+        "default": true,
+        "hint": "When kira_session_merger (KSM) merges messages from other groups/DMs or peek pool, append only the unseen new items to the latest user turn instead of mutating earlier history.",
+        "locales": {
+          "zh": {
+            "name": "KSM 跨会话 / 偷看消息增量同步（强推荐）",
+            "hint": "当 KSM 把其他群/私聊或偷看池的新消息合并进来时，仅把本会话尚未见过的新增消息作为增量块附在本轮末尾，既完整保留 KSM 跨会话记忆，又绝不破坏前面的 Prompt Cache！默认：开。"
+          }
+        }
+      },
+      "ksm_delta_max_items": {
+        "type": "integer",
+        "name": "Max delta items per turn",
+        "default": 12,
+        "hint": "Maximum number of newly arrived cross-session/peek messages appended per turn.",
+        "locales": {
+          "zh": {
+            "name": "单轮最多同步跨会话增量条数",
+            "hint": "防止其他群突然刷屏导致单轮增量过长，优先保留最新 N 条。默认：12。"
+          }
+        }
+      },
+      "sync_reply_message_ids": {
+        "type": "switch",
+        "name": "Sync previous bot message_id as delta",
+        "default": true,
+        "hint": "Preserves KiraAI's knowledge of its own sent message_id(s) (for recall/reply) via a compact delta note on the next turn, without rewriting the previous assistant message.",
+        "locales": {
+          "zh": {
+            "name": "增量同步上一轮已发消息的 message_id",
+            "hint": "不改写上一轮 Assistant 历史原文（保缓存），而是在下一轮用一行轻量备注告知模型刚发出消息的 message_id，完整保留撤回/引用自己消息的能力。默认：开。"
+          }
+        }
+      }
+    }
+  },
+  "section_compat": {
+    "type": "section",
+    "name": "4. Streaming Usage Fix & Diagnostics",
+    "collapsed": true,
+    "locales": {
+      "zh": {
+        "name": "④ 流式缓存统计修复与诊断"
+      }
+    },
+    "fields": {
+      "fix_anthropic_stream_usage": {
+        "type": "switch",
+        "name": "Fix Anthropic streaming message_delta usage",
+        "default": true,
+        "hint": "Merges input_tokens and cache_read_input_tokens from Anthropic SSE message_delta events (where Magpie agy-cli reports actual cache hits), fixing the 0.0% cache display bug in KiraAI logs and Token Stats.",
+        "locales": {
+          "zh": {
+            "name": "修复 Anthropic 流式缓存统计（message_delta）",
+            "hint": "补齐从 Anthropic SSE 的 message_delta 中读取 input_tokens 与 cache_read_input_tokens，解决 KiraAI 日志与 Token 统计插件总是显示 0% 缓存的假象。默认：开。"
+          }
+        }
+      },
+      "debug_log": {
+        "type": "switch",
+        "name": "Verbose debug logging",
+        "default": false,
+        "hint": "Log detailed ledger hit/miss/reset reasons and KSM delta counts on each request.",
+        "locales": {
+          "zh": {
+            "name": "输出详细调试日志",
+            "hint": "打印每轮的账本命中/冷启动/重置原因、KSM 增量条数与思考档位注入情况，排障时可打开。默认：关。"
+          }
+        }
+      }
+    }
+  }
+}
