@@ -115,7 +115,8 @@
 |---|---|---|
 | **`kira_session_merger`（KSM）** | ✅ 完整兼容 | 支持跨群/私聊合并、偷看池 `[msg_type: peek]` 增量同步、硬重开摘要检测、`route_hop` 自动重置、原生媒体引用 |
 | **`kira_accelerator`（提速器）** | ✅ 完整兼容 | 与 `LLMClientProxy`、强制流式、抢先发送、HTTP 连接池复用的补丁点完全不冲突，任意加载顺序均可协同工作 |
-| **`kira_plugin_kiraos`（双脑记忆）** | ✅ 完整兼容 | 记忆召回正常注入最新一轮，不因 `<system_reminder>` 丢弃而破坏缓存 |
+| **`kira_plugin_kiraos` / `alife_memory_z`（记忆插件）** | ✅ 完整兼容 | 完整透传静态规则与每轮被动召回记忆（`persist=False`），自动记录持久化指纹避免次轮误判重复同步 |
+| **`reboot_plugin` / 独立 ADS（`auto_delete_session`）** | ✅ 完整兼容 | 精准区分后台渐进压缩（保活缓存）与 `/reboot` / `keep_turns=0` 彻底清空重开（自动重置账本不残留旧对话） |
 | **`midflight_message_plugin`** | ✅ 完整兼容 | 连续步数中途消息流入（`steer` / `tool_result`）均保持同一活会话命中 |
 | **`KiraAI_token_stats_plugin`** | ✅ 增强兼容 | 修复 `message_delta` 后可准确统计真实缓存命中率与节省量 |
 | **`model-router` / `model-fallback`** | ✅ 完整兼容 | 永不原地修改 `request.messages`，主模型报错切换备用模型时零污染、零回滚风险 |
@@ -152,6 +153,12 @@ python data/plugins/kira_magpie_acp_cache/tests/test_acp_cache.py
 
 <details>
 <summary><b>更新日志 / Changelog（点击展开）</b></summary>
+
+### v1.2.3
+- **全面兼容 `alife_memory_z`、`kira-ai-plugin-qq-enhance2`、`sustained-chat`、`payload-defense`、`kira_rhythm_Date` 等所有使用 `persist=False` 注入 `user_prompt` 的插件**：自动记录当前轮 `persist=True` 的持久化指纹，彻底消除次轮落盘剥离临时块后把本群上轮消息误判为“未见跨会话增量”重复同步进 `<context_sync>` 的问题，零改动对方逻辑、零额外 token 浪费。
+- **修复 `reboot_plugin`（`/reboot` 默认 `memory_only` 模式）与独立 ADS 彻底清空仅留 `[前情摘要]` 时漏重置账本的问题**：精准区分“后台渐进压缩（保留了近期原话 → 继续保活缓存）”与“彻底清空重开（历史仅剩摘要、0 条非摘要原话 → 立即冷启重置账本）”，并统一支持带来源前缀的 `[前情摘要|系统注入]` 识别。
+- **补全 KSM 全部来源前缀格式识别**：兼容 `source_tag_mode = "compact"`（`[gm:123|群名]` / `[dm:123|昵称]`）与 `prefix` 补全字段（`[group_name: ...]` / `[user_nickname: ...]` / `[chat_type: ...]` / `[title: ...]`），避免指纹漂移重复同步。
+- **取消单条增量文本 500 字硬截断**：`format_delta_line` 默认不再对长跨会话消息或识图描述做隐式截断，完整保留冷会话解冻与跨群消息原文。
 
 ### v1.2.2
 - **KSM 跨会话增量条数默认不设上限**：`ksm_delta_max_items` 默认值从 `12` 调整为 **`0`（不限制）**，完整同步两轮之间所有未见过的跨群/私聊/偷看新消息，避免静默截断丢信息；仍保留在高级设置与配置项中按需手动限制（`0`–`1000`）。

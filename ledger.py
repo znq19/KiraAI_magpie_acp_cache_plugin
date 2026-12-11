@@ -49,7 +49,7 @@ _MSG_ID_EXTRACT_RE = re.compile(
     re.IGNORECASE,
 )
 _SOURCE_PREFIX_RE = re.compile(
-    r"^(?:\[(?:source|source_sid|session|msg_type)[^\]]*\]\s*)+",
+    r"^(?:\[(?:source|source_sid|session|msg_type|gm|dm|group_name|user_nickname|chat_type|title)\s*:[^\]]*\]\s*)+",
     re.IGNORECASE,
 )
 _CONTEXT_SYNC_BLOCK_RE = re.compile(
@@ -202,13 +202,24 @@ def extract_reply_message_ids(msg: dict[str, Any]) -> list[str]:
     return out
 
 
+def is_summary_message(msg: dict[str, Any]) -> bool:
+    """Return True if msg is a KSM / ADS / reboot_plugin [前情摘要|系统注入] summary."""
+    if msg.get("role") != "user":
+        return False
+    text = _extract_plain_text(msg.get("content")).lstrip()
+    if not text:
+        return False
+    stripped = _SOURCE_PREFIX_RE.sub("", text).lstrip()
+    return stripped.startswith(KSM_SUMMARY_MARKER)
+
+
 def extract_ksm_summary_fp(messages: list[dict[str, Any]]) -> str:
-    """Return fingerprint of any KSM/ADS summary message present in history."""
+    """Return fingerprint of any KSM/ADS/reboot summary message present in history."""
     summaries: list[str] = []
     for msg in messages:
-        text = _extract_plain_text(msg.get("content")).lstrip()
-        if text.startswith(KSM_SUMMARY_MARKER):
-            summaries.append(text)
+        if is_summary_message(msg):
+            text = _extract_plain_text(msg.get("content")).lstrip()
+            summaries.append(_SOURCE_PREFIX_RE.sub("", text).lstrip())
     if not summaries:
         return ""
     return _sha256("\n---\n".join(summaries))[:24]
@@ -266,8 +277,8 @@ def append_text_to_user_message(msg: dict[str, Any], extra_text: str) -> dict[st
     return cloned
 
 
-def format_delta_line(msg: dict[str, Any], max_chars: int = 500) -> str:
-    """Format an unseen cross-session / peek / proactive message compactly."""
+def format_delta_line(msg: dict[str, Any], max_chars: int = 0) -> str:
+    """Format an unseen cross-session / peek / proactive message without silent loss."""
     role = str(msg.get("role") or "user")
     text = _extract_plain_text(msg.get("content")).strip()
     text = _SYSTEM_REMINDER_RE.sub("", text).strip()
@@ -277,7 +288,7 @@ def format_delta_line(msg: dict[str, Any], max_chars: int = 500) -> str:
             text = f"[{len(media)} image(s)]"
         else:
             return ""
-    if len(text) > max_chars:
+    if max_chars > 0 and len(text) > max_chars:
         text = text[:max_chars] + "...(truncated)"
     label = "assistant" if role == "assistant" else "user"
     return f"- ({label}) {text}"
@@ -646,17 +657,9 @@ class ACPSessionLedger:
                 if fp == current_user_fp:
                     continue
                 # When reset_on_ksm_summary is off (default), our warm ledger already
-                # retains the verbatim pre-summary history, so skip re-injecting KSM's
+                # retains the verbatim pre-summary history, so skip re-injecting KSM/ADS's
                 # compressed [前情摘要|系统注入] summary as a redundant delta.
-                if (
-                    not settings.reset_on_ksm_summary
-                    and role == "user"
-                    and _SOURCE_PREFIX_RE.sub(
-                        "", _extract_plain_text(msg.get("content")).lstrip()
-                    )
-                    .lstrip()
-                    .startswith(KSM_SUMMARY_MARKER)
-                ):
+                if not settings.reset_on_ksm_summary and is_summary_message(msg):
                     extra_seen_fps.append(fp)
                     continue
                 line = format_delta_line(msg)
@@ -733,8 +736,15 @@ class ACPSessionLedger:
             return "incomplete_tool_turn"
         if entry.system_hash != sys_hash:
             return "system_changed"
-        if len(conv_msgs) <= 1 and entry.turn_count > 0:
-            return "session_cleared"
+        if entry.turn_count > 0:
+            if len(conv_msgs) <= 1:
+                return "session_cleared"
+            # Detect full context reset (e.g. reboot_plugin memory_only mode or ADS
+            # full clear with keep_turns=0) where only [前情摘要] remains in history
+            # and zero non-summary turns survive, while preserving warm cache during
+            # KSM/ADS background progressive compaction that retains recent turns.
+            if not any(not is_summary_message(m) for m in conv_msgs[:-1]):
+                return "session_cleared"
         if (
             settings.reset_on_ksm_summary
             and summary_fp

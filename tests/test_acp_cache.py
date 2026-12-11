@@ -317,10 +317,13 @@ def test_ksm_cross_session_delta_and_hard_reset():
     ledger.commit(p3, assistant_text="<msg><text>嗯哼</text></msg>", now=142.0)
 
     # By default (reset_on_ksm_summary=False), KSM's background [前情摘要|系统注入]
+    # progressive compaction (which retains recent keep>=1 turns alongside the summary)
     # keeps the warm ACP cache intact and skips re-injecting the redundant summary.
     t4_in = [
         sys_msg,
         {"role": "user", "content": f"{KSM_SUMMARY_MARKER} 以下是更早对话的自动摘要：聊了开黑。"},
+        {"role": "user", "content": "[message_id: 4] 好的"},
+        {"role": "assistant", "content": "<msg><text>嗯哼</text></msg>"},
         {"role": "user", "content": "<system_reminder>t4</system_reminder>\n[message_id: 5] 继续"},
     ]
     p4 = ledger.prepare(
@@ -338,6 +341,8 @@ def test_ksm_cross_session_delta_and_hard_reset():
     t5_in = [
         sys_msg,
         {"role": "user", "content": f"{KSM_SUMMARY_MARKER} 新一轮自动摘要：聊完开黑又继续聊。"},
+        {"role": "user", "content": "[message_id: 5] 继续"},
+        {"role": "assistant", "content": "<msg><text>继续聊</text></msg>"},
         {"role": "user", "content": "<system_reminder>t5</system_reminder>\n[message_id: 6] 走起"},
     ]
     p5 = ledger.prepare(
@@ -971,7 +976,7 @@ def test_sidebar_webui_page_assets_and_bindings():
     from webui.plugin_bindings import PluginWebBindings
 
     manifest = json.loads((PLUGIN_DIR / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.2.2"
+    assert manifest["version"] == "1.2.3"
     assert (PLUGIN_DIR / "icon.svg").is_file()
     svg_text = (PLUGIN_DIR / "icon.svg").read_text(encoding="utf-8")
     assert "<svg" in svg_text and "currentColor" in svg_text
@@ -1143,7 +1148,7 @@ def test_webui_api_endpoints_and_settings_hot_reload():
             )
 
             status = await plugin.api_status()
-            assert status["version"] == "1.2.2"
+            assert status["version"] == "1.2.3"
             assert status["summary"]["active_sessions"] == 1
             assert status["summary"]["avg_cache_hit_rate"] == 85.0
             assert status["summary"]["usage_cache_read_total"] == 8500
@@ -1771,6 +1776,194 @@ def test_v122_unlimited_ksm_delta_and_migration():
                 await plug_ui.terminate()
 
     asyncio.run(_run())
+
+
+def test_v123_alife_memory_reboot_ads_ksm_compact_and_no_delta_truncation():
+    """Verify v1.2.3 ecosystem fixes:
+    1. alife_memory_z / qq-enhance2 / sustained-chat persist=False user_prompt blocks
+       are sent verbatim without causing false <context_sync> echoes on the next turn.
+    2. reboot_plugin (memory_only with [前情摘要]) & ADS full clear (keep_turns=0)
+       reset the ledger, while KSM/ADS progressive compaction (keep_turns>0) keeps warm cache.
+    3. Prefixed [前情摘要] summaries are recognized when reset_on_ksm_summary=True.
+    4. KSM source_tag_mode='compact' ([gm:123|群名]) & prefix ([group_name:...]) do not
+       trigger duplicate delta echoes.
+    5. Cold-session wake-up messages > 500 chars are synced verbatim without truncation.
+    """
+    from core.prompt_manager import Prompt
+
+    # 1. alife_memory_z + qq-enhance2 persist=False end-to-end test
+    async def _run_alife():
+        plugin_main_mod._RELOAD_HANDOFF = None
+        captured: list[dict] = []
+        model_info = SimpleNamespace(
+            model_name="agy-cli/gemini-4-neon",
+            provider_name="magpie（Anthropic）",
+            provider_id="p_magpie",
+            provider_config={"base_url": "http://127.0.0.1:3425/v1", "api_key": "magpie"},
+            model_config={"max_tokens": 4096, "timeout": 120, "section_advanced": {}},
+        )
+        p = MagpieACPCachePlugin(SimpleNamespace(event_bus=None), {})
+        await p.initialize()
+        try:
+            client = AnthropicCompatibleLLMClient(model_info)
+            ev = SimpleNamespace(sid="qq:gm:alife_test")
+
+            # Turn 1: alife_memory_z + qq-enhance2 inject persist=False prompts
+            client._build_client = lambda: _FakeAsyncAnthropic(
+                captured, "<msg><text>reply 1</text></msg>", 0
+            )
+            alife_block_1 = '{"m":{"facts":["user likes matcha"]}}'
+            qq_env_1 = "[群动态·截至 07:45]\n· 用户A 拍了拍 你"
+            user_text_1 = "[Dec 12 2026 07:45 Sat] [message_id: 101] | 早上好呀"
+            req1 = LLMRequest(
+                messages=[
+                    OpenAIMessage(role="system", content="Persona + alife_rules"),
+                    OpenAIMessage(
+                        role="user",
+                        content=f"{alife_block_1}\n{qq_env_1}\n{user_text_1}",
+                    ),
+                ],
+                user_prompt=[
+                    Prompt(alife_block_1, name="alife_memory", persist=False),
+                    Prompt(qq_env_1, name="qq_social_env", persist=False),
+                    Prompt(user_text_1, name="message", persist=True),
+                ],
+            )
+            await p.tag_im_request(ev, req1)
+            _ = [c async for c in client.chat_stream(req1)]
+            # Verify alife_memory_z content reached upstream verbatim!
+            sent_t1 = str(captured[0]["messages"][-1]["content"])
+            assert "user likes matcha" in sent_t1
+            assert "早上好呀" in sent_t1
+
+            # Turn 2: KiraAI persisted ONLY user_text_1 (no alife_block_1, no qq_env_1)
+            # AND KSM compact mode prepended [gm:100|测试群] to Turn 1's saved message!
+            client._build_client = lambda: _FakeAsyncAnthropic(
+                captured, "<msg><text>reply 2</text></msg>", 35000
+            )
+            alife_block_2 = '{"m":{"facts":["user likes matcha","new fact"]}}'
+            user_text_2 = "[Dec 12 2026 07:46 Sat] [message_id: 102] | 今天吃啥"
+            req2 = LLMRequest(
+                messages=[
+                    OpenAIMessage(role="system", content="Persona + alife_rules"),
+                    OpenAIMessage(role="user", content=f"[gm:100|测试群] {user_text_1}"),
+                    OpenAIMessage(
+                        role="assistant",
+                        content='<msg message_id="9001"><text>reply 1</text></msg>',
+                    ),
+                    OpenAIMessage(role="user", content=f"{alife_block_2}\n{user_text_2}"),
+                ],
+                user_prompt=[
+                    Prompt(alife_block_2, name="alife_memory", persist=False),
+                    Prompt(user_text_2, name="message", persist=True),
+                ],
+            )
+            await p.tag_im_request(ev, req2)
+            _ = [c async for c in client.chat_stream(req2)]
+
+            # Prefix byte-identical, new alife_memory intact, ZERO false delta echo of user_text_1!
+            assert captured[1]["messages"][0] == captured[0]["messages"][0]
+            sent_t2 = str(captured[1]["messages"][-1]["content"])
+            assert "new fact" in sent_t2
+            assert "Recent updates from other merged sessions" not in sent_t2
+            assert p.ledger.stats["ksm_deltas_synced"] == 0
+        finally:
+            await p.terminate()
+            plugin_main_mod._RELOAD_HANDOFF = None
+
+    asyncio.run(_run_alife())
+
+    # 2. reboot_plugin (memory_only with summary) vs KSM/ADS progressive compaction
+    settings_keep = PluginSettings(reset_on_ksm_summary=False, ksm_delta_sync=True, ksm_delta_max_items=0)
+    ledger = ACPSessionLedger()
+    key = ("qq:gm:reboot_ads", "magpie", "http://127.0.0.1:3425/v1")
+    p1 = ledger.prepare(
+        key=key,
+        sid="qq:gm:reboot_ads",
+        turn_id="r1",
+        resolved_messages=[
+            {"role": "system", "content": "Persona"},
+            {"role": "user", "content": "turn 1"},
+        ],
+        settings=settings_keep,
+    )
+    ledger.commit(p1, assistant_text="<msg><text>a1</text></msg>")
+
+    # 2a. Background KSM/ADS progressive compaction (keeps summary + turn 1) -> stays warm_hit!
+    p2 = ledger.prepare(
+        key=key,
+        sid="qq:gm:reboot_ads",
+        turn_id="r2",
+        resolved_messages=[
+            {"role": "system", "content": "Persona"},
+            {"role": "user", "content": "[session: qq:gm:reboot_ads] [前情摘要|系统注入] earlier summary"},
+            {"role": "user", "content": "[session: qq:gm:reboot_ads] [group_name: 测试群] turn 1"},
+            {"role": "assistant", "content": "<msg><text>a1</text></msg>"},
+            {"role": "user", "content": "turn 2"},
+        ],
+        settings=settings_keep,
+    )
+    assert p2.mode == "warm_hit"
+    assert p2.delta_count == 0
+    ledger.commit(p2, assistant_text="<msg><text>a2</text></msg>")
+
+    # 2b. Cold session wakes up with an 850-char image description -> synced verbatim without truncation!
+    long_cold_msg = "[gm:999|冷群] [Image " + ("细节描述" * 210) + "]"
+    assert len(long_cold_msg) > 800
+    p3 = ledger.prepare(
+        key=key,
+        sid="qq:gm:reboot_ads",
+        turn_id="r3",
+        resolved_messages=[
+            {"role": "system", "content": "Persona"},
+            {"role": "user", "content": long_cold_msg},
+            {"role": "user", "content": "turn 2"},
+            {"role": "assistant", "content": "<msg><text>a2</text></msg>"},
+            {"role": "user", "content": "turn 3"},
+        ],
+        settings=settings_keep,
+    )
+    assert p3.mode == "warm_hit"
+    assert p3.delta_count == 1
+    wire_last = p3.wire_messages[-1]["content"]
+    assert long_cold_msg in wire_last
+    assert "...(truncated)" not in wire_last
+    ledger.commit(p3, assistant_text="<msg><text>a3</text></msg>")
+
+    # 2c. reboot_plugin (/reboot memory_only with summary) leaves ONLY [前情摘要] in history -> MUST reset!
+    p4 = ledger.prepare(
+        key=key,
+        sid="qq:gm:reboot_ads",
+        turn_id="r4",
+        resolved_messages=[
+            {"role": "system", "content": "Persona"},
+            {"role": "user", "content": "[前情摘要|系统注入] fresh reboot summary"},
+            {"role": "user", "content": "fresh turn after /reboot"},
+        ],
+        settings=settings_keep,
+    )
+    assert p4.mode == "cold_start"
+    assert p4.reset_reason == "session_cleared"
+    assert len(p4.wire_messages) == 3
+    ledger.commit(p4, assistant_text="<msg><text>fresh reply</text></msg>")
+
+    # 2d. Prefixed summary detected properly when reset_on_ksm_summary=True
+    settings_reset = PluginSettings(reset_on_ksm_summary=True)
+    p5 = ledger.prepare(
+        key=key,
+        sid="qq:gm:reboot_ads",
+        turn_id="r5",
+        resolved_messages=[
+            {"role": "system", "content": "Persona"},
+            {"role": "user", "content": "[session: qq:gm:reboot_ads] [前情摘要|系统注入] updated summary v2"},
+            {"role": "user", "content": "fresh turn after /reboot"},
+            {"role": "assistant", "content": "<msg><text>fresh reply</text></msg>"},
+            {"role": "user", "content": "turn after summary v2"},
+        ],
+        settings=settings_reset,
+    )
+    assert p5.mode == "cold_start"
+    assert p5.reset_reason == "ksm_summary_reset"
 
 
 def test_real_plugin_manager_metadata_load():

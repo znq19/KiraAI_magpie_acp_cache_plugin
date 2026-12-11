@@ -43,7 +43,7 @@ from .patches import CircuitBreaker, PatchRegistry, install_patch
 from .stream_usage import stream_anthropic_with_merged_usage
 
 PLUGIN_ID = "kira_magpie_acp_cache"
-PLUGIN_VERSION = "1.2.2"
+PLUGIN_VERSION = "1.2.3"
 _CTX_ATTR = "_kira_magpie_acp_ctx"
 _ACTIVE_OWNER_ATTR = "__kira_magpie_acp_active__"
 _RELOAD_HANDOFF_TTL = 15.0
@@ -56,6 +56,57 @@ def _current_task_id() -> int:
         return id(task) if task is not None else 0
     except RuntimeError:
         return 0
+
+
+def _persisted_user_fingerprint(
+    request: LLMRequest, raw_user_msg: dict[str, Any] | None
+) -> str:
+    """Compute the fingerprint of the persisted (persist=True) user message.
+
+    Plugins such as alife_memory_z, kira-ai-plugin-qq-enhance2, sustained-chat,
+    kira-ai-plugin-payload-defense, and kira_rhythm_Date inject per-turn context
+    into request.user_prompt with persist=False. KiraAI strips those blocks when
+    saving the turn to session history, so recording this fingerprint prevents
+    the saved user message from being misclassified as an unseen cross-session
+    delta on the next turn.
+    """
+    if raw_user_msg is None or raw_user_msg.get("role") != "user":
+        return ""
+    user_prompts = getattr(request, "user_prompt", None)
+    if not isinstance(user_prompts, list) or not user_prompts:
+        return ""
+    if not any(not getattr(p, "persist", True) for p in user_prompts):
+        return ""
+
+    parts: list[str] = []
+    for p in user_prompts:
+        if not getattr(p, "persist", True):
+            continue
+        to_str = getattr(p, "to_string", None)
+        if callable(to_str):
+            parts.append(str(to_str()))
+        elif isinstance(p, str):
+            parts.append(p)
+    persisted_text = "".join(parts)
+
+    raw_content = raw_user_msg.get("content")
+    if isinstance(raw_content, list):
+        media_parts = [
+            item
+            for item in raw_content
+            if isinstance(item, dict) and item.get("type") not in ("text", "input_text")
+        ]
+        if not persisted_text and not media_parts:
+            return ""
+        content: list[Any] = []
+        if persisted_text:
+            content.append({"type": "text", "text": persisted_text})
+        content.extend(media_parts)
+        return message_fingerprint({"role": "user", "content": content})
+
+    if not persisted_text:
+        return ""
+    return message_fingerprint({"role": "user", "content": persisted_text})
 
 
 def _resolve_active_owner(client_self: Any) -> Any | None:
@@ -425,6 +476,14 @@ class MagpieACPCachePlugin(BasePlugin):
             resolved_messages=raw_dicts,
             settings=self.settings,
         )
+
+        # Record the persist=True user-message fingerprint (stripping persist=False
+        # blocks injected by alife_memory_z, qq-enhance2, sustained-chat, etc.) so
+        # the saved turn is recognized on the next turn without false delta replays.
+        if plan.mode in ("cold_start", "warm_hit") and raw_dicts:
+            persisted_fp = _persisted_user_fingerprint(request, raw_dicts[-1])
+            if persisted_fp and persisted_fp not in plan.extra_seen_fps:
+                plan.extra_seen_fps.append(persisted_fp)
 
         if plan.warn_dynamic_system:
             logger.warning(
