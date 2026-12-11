@@ -283,6 +283,39 @@ def format_delta_line(msg: dict[str, Any], max_chars: int = 500) -> str:
     return f"- ({label}) {text}"
 
 
+_CONTEXT_OVERFLOW_PATTERNS: tuple[str, ...] = (
+    "context length",
+    "context_length",
+    "context window",
+    "maximum context",
+    "prompt is too long",
+    "too many tokens",
+    "token limit",
+    "exceeds the maximum",
+    "max_tokens_exceeded",
+    "input is too long",
+    "request too large",
+    "payload too large",
+    "entity too large",
+    "http 413",
+    "status code: 413",
+    "error code: 413",
+)
+
+
+def is_context_overflow_error(exc_or_msg: BaseException | str | None) -> bool:
+    """Return True when an upstream failure indicates context/payload overflow."""
+    if exc_or_msg is None:
+        return False
+    status_code = getattr(exc_or_msg, "status_code", None)
+    if status_code == 413:
+        return True
+    text = str(exc_or_msg).lower()
+    if not text:
+        return False
+    return any(pat in text for pat in _CONTEXT_OVERFLOW_PATTERNS)
+
+
 @dataclass
 class LedgerEntry:
     """Persistent in-memory state of one active ACP conversation ledger."""
@@ -307,6 +340,7 @@ class LedgerEntry:
     consecutive_sys_changes: int = 0
     warned_sys_change: bool = False
     dirty: bool = False
+    dirty_reason: str = ""
 
     def remember_fp(self, fp: str) -> None:
         if not fp or fp in self.seen_fps:
@@ -611,6 +645,16 @@ class ACPSessionLedger:
                 # Avoid duplicating the exact current user message if already echoed.
                 if fp == current_user_fp:
                     continue
+                # When reset_on_ksm_summary is off (default), our warm ledger already
+                # retains the verbatim pre-summary history, so skip re-injecting KSM's
+                # compressed [前情摘要|系统注入] summary as a redundant delta.
+                if (
+                    not settings.reset_on_ksm_summary
+                    and role == "user"
+                    and KSM_SUMMARY_MARKER in _extract_plain_text(msg.get("content"))
+                ):
+                    extra_seen_fps.append(fp)
+                    continue
                 line = format_delta_line(msg)
                 if line:
                     unseen_candidates.append((fp, line))
@@ -679,25 +723,29 @@ class ACPSessionLedger:
         if not conv_msgs or conv_msgs[-1].get("role") != "user":
             return "non_user_tail"
         if entry.dirty:
-            return "previous_error"
+            return entry.dirty_reason or "previous_error"
         if entry.pending_tool_assistant is not None:
             return "incomplete_tool_turn"
         if entry.system_hash != sys_hash:
             return "system_changed"
         if len(conv_msgs) <= 1 and entry.turn_count > 0:
             return "session_cleared"
-        if summary_fp and summary_fp != entry.last_summary_fp:
+        if (
+            settings.reset_on_ksm_summary
+            and summary_fp
+            and summary_fp != entry.last_summary_fp
+        ):
             return "ksm_summary_reset"
         if (
             settings.idle_reset_seconds > 0
             and (now - entry.last_used_at) > settings.idle_reset_seconds
         ):
             return "idle_expired"
-        if entry.turn_count >= settings.max_cached_turns:
+        if settings.max_cached_turns > 0 and entry.turn_count >= settings.max_cached_turns:
             return "max_turns"
-        if entry.total_chars >= settings.max_ledger_chars:
+        if settings.max_ledger_chars > 0 and entry.total_chars >= settings.max_ledger_chars:
             return "max_chars"
-        if entry.media_bytes >= settings.max_media_bytes:
+        if settings.max_media_bytes > 0 and entry.media_bytes >= settings.max_media_bytes:
             return "max_media"
         return ""
 
@@ -789,6 +837,7 @@ class ACPSessionLedger:
             entry.last_synced_msg_ids.add(mid)
 
         entry.dirty = False
+        entry.dirty_reason = ""
         entry.last_used_at = ts
         entry.active_turn_id = plan.turn_id
 
@@ -811,15 +860,30 @@ class ACPSessionLedger:
             # steered user message on the same turn.
             entry.last_raw_len = plan.raw_conv_len + 1
 
-    def abort(self, plan: TurnPlan) -> None:
-        """Handle an upstream error/cancellation without corrupting ledger history."""
+    def abort(
+        self, plan: TurnPlan, exc: BaseException | str | None = None
+    ) -> None:
+        """Handle an upstream error/cancellation without corrupting ledger history.
+
+        - Continuation failures always mark the entry dirty because the tool loop
+          was interrupted mid-turn.
+        - Warm-hit failures mark the entry dirty ONLY on real context-length or
+          payload-too-large errors (automatic self-healing when artificial caps
+          are disabled); transient network/429/5xx errors keep the warm prefix
+          intact so immediate retries still hit cache.
+        """
+        entry = self._entries.get(plan.key)
+        if entry is None:
+            return
+        overflow = is_context_overflow_error(exc)
         if plan.mode == "continuation":
-            entry = self._entries.get(plan.key)
-            if entry is not None:
-                # A mid-turn tool step failed; force a clean reset on the next turn.
-                entry.dirty = True
-                entry.pending_tool_assistant = None
-        # For cold_start and warm_hit, nothing was mutated in self._entries yet!
+            entry.dirty = True
+            entry.dirty_reason = "context_overflow" if overflow else "previous_error"
+            entry.pending_tool_assistant = None
+        elif plan.mode == "warm_hit" and overflow:
+            entry.dirty = True
+            entry.dirty_reason = "context_overflow"
+            entry.pending_tool_assistant = None
 
     def summary(self) -> dict[str, Any]:
         total = self.stats["total_requests"]

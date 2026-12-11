@@ -37,12 +37,13 @@ class PluginSettings:
     apply_effort_to_non_im: bool = False
 
     enable_ledger: bool = True
-    max_cached_turns: int = 25
-    idle_reset_seconds: int = 300
-    max_ledger_chars: int = 180_000
-    max_media_mb: int = 8
+    max_cached_turns: int = 0
+    idle_reset_seconds: int = 0
+    max_ledger_chars: int = 0
+    max_media_mb: int = 0
     ksm_delta_sync: bool = True
     ksm_delta_max_items: int = 12
+    reset_on_ksm_summary: bool = False
     sync_reply_message_ids: bool = True
 
     fix_anthropic_stream_usage: bool = True
@@ -50,7 +51,7 @@ class PluginSettings:
 
     @property
     def max_media_bytes(self) -> int:
-        return max(1, self.max_media_mb) * 1024 * 1024
+        return self.max_media_mb * 1024 * 1024 if self.max_media_mb > 0 else 0
 
     @classmethod
     def from_raw(cls, raw: dict[str, Any] | None) -> "PluginSettings":
@@ -68,6 +69,11 @@ class PluginSettings:
         if not prefixes:
             prefixes = DEFAULT_MODEL_PREFIXES
 
+        raw_turns = _int(sec_ledger.get("max_cached_turns"), 0)
+        raw_idle = _int(sec_ledger.get("idle_reset_seconds"), 0)
+        raw_chars = _int(sec_ledger.get("max_ledger_chars"), 0)
+        raw_media = _int(sec_ledger.get("max_media_mb"), 0)
+
         return cls(
             enabled=bool(sec_gen.get("enabled", True)),
             auto_detect=bool(sec_gen.get("auto_detect", True)),
@@ -79,12 +85,13 @@ class PluginSettings:
             thinking_effort=effort,
             apply_effort_to_non_im=bool(sec_think.get("apply_effort_to_non_im", False)),
             enable_ledger=bool(sec_ledger.get("enable_ledger", True)),
-            max_cached_turns=max(2, _int(sec_ledger.get("max_cached_turns"), 25)),
-            idle_reset_seconds=max(0, _int(sec_ledger.get("idle_reset_seconds"), 300)),
-            max_ledger_chars=max(10_000, _int(sec_ledger.get("max_ledger_chars"), 180_000)),
-            max_media_mb=max(1, _int(sec_ledger.get("max_media_mb"), 8)),
+            max_cached_turns=0 if raw_turns <= 0 else max(2, raw_turns),
+            idle_reset_seconds=max(0, raw_idle),
+            max_ledger_chars=0 if raw_chars <= 0 else max(10_000, raw_chars),
+            max_media_mb=max(0, raw_media),
             ksm_delta_sync=bool(sec_ledger.get("ksm_delta_sync", True)),
             ksm_delta_max_items=max(1, _int(sec_ledger.get("ksm_delta_max_items"), 12)),
+            reset_on_ksm_summary=bool(sec_ledger.get("reset_on_ksm_summary", False)),
             sync_reply_message_ids=bool(sec_ledger.get("sync_reply_message_ids", True)),
             fix_anthropic_stream_usage=bool(
                 sec_compat.get("fix_anthropic_stream_usage", True)

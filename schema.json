@@ -179,49 +179,49 @@
       },
       "max_cached_turns": {
         "type": "integer",
-        "name": "Max cached turns per cycle",
-        "default": 25,
-        "hint": "After this many consecutive cached turns, the ledger cleanly resets to KiraAI/KSM's latest trimmed history to start a new cache cycle. Recommended: 15-40.",
+        "name": "Max cached turns per cycle (0 = unlimited)",
+        "default": 0,
+        "hint": "0 (default) = unlimited; keeps prompt cache and live ACP sessions warm without artificial turn resets, relying on automatic overflow self-healing when upstream limits are reached. Set >= 2 if you want periodic resets.",
         "locales": {
           "zh": {
-            "name": "单周期最大缓存轮数",
-            "hint": "连续命中缓存达到该轮数后，自动用 KiraAI/KSM 最新裁剪历史重置并开启下一段缓存周期，防止上下文无限膨胀。推荐 15–40，默认：25。"
+            "name": "单周期最大缓存轮数（0=不限制）",
+            "hint": "0（默认）= 不限制，最大程度吃满云端缓存与 Magpie 活会话；若上游真的超长报错会自动自愈重建。如需按轮数定期瘦身可手动填正整数（≥2）。"
           }
         }
       },
       "idle_reset_seconds": {
         "type": "integer",
-        "name": "Idle reset timeout (seconds)",
-        "default": 300,
-        "hint": "Reset the ledger when a session has been idle longer than this (Google prompt cache TTL is ~5 min = 300s). Set 0 to disable idle reset.",
+        "name": "Idle reset timeout in seconds (0 = disabled)",
+        "default": 0,
+        "hint": "0 (default) = disabled; avoids prematurely breaking long-lived cloud prompt caches or Magpie's 10-minute live process / 6-hour resume window. Set > 0 to reset idle sessions after N seconds.",
         "locales": {
           "zh": {
-            "name": "空闲自动重置时间（秒）",
-            "hint": "同一会话超过该秒数没说话时，下次聊天自动重置账本（对齐 Google 约 5 分钟缓存有效期）。填 0 表示不按空闲重置。默认：300。"
+            "name": "空闲自动重置时间（秒，0=关闭）",
+            "hint": "0（默认）= 关闭，避免提前打断云端长效缓存与 Magpie 10 分钟活进程/6 小时恢复窗口。如需闲置超 N 秒后强制重建可手动填正整数。"
           }
         }
       },
       "max_ledger_chars": {
         "type": "integer",
-        "name": "Max ledger text budget (chars)",
-        "default": 180000,
-        "hint": "Soft safety cap on accumulated conversation characters in one ledger cycle before resetting cleanly. Default: 180000.",
+        "name": "Max ledger text budget in chars (0 = unlimited)",
+        "default": 0,
+        "hint": "0 (default) = unlimited; relies on automatic upstream context-overflow self-healing instead of guessing an arbitrary char cap. Set >= 10000 to enforce a manual cap.",
         "locales": {
           "zh": {
-            "name": "单周期账本字符上限",
-            "hint": "账本累计字符数超过此安全上限时自动重置，避免上下文过大。默认：180000。"
+            "name": "单周期账本字符上限（0=不限制）",
+            "hint": "0（默认）= 不限制，依赖上游真超限时自动自愈重建而非人为提前截断。如需手动限长可填 ≥10000。"
           }
         }
       },
       "max_media_mb": {
         "type": "integer",
-        "name": "Max accumulated media per ledger (MB)",
-        "default": 8,
-        "hint": "Safety cap on total resolved base64 media kept in one session ledger in memory; resets cleanly on the next turn once exceeded.",
+        "name": "Max accumulated media per ledger in MB (0 = unlimited)",
+        "default": 0,
+        "hint": "0 (default) = unlimited; relies on automatic payload-too-large self-healing. Set >= 1 to cap in-memory base64 media per session.",
         "locales": {
           "zh": {
-            "name": "单会话账本图片内存上限（MB）",
-            "hint": "防止带大量原生图片的对话占用过高内存；超限时下一轮自动平滑重置。默认：8。"
+            "name": "单会话账本图片内存上限（MB，0=不限制）",
+            "hint": "0（默认）= 不限制，遇到上游请求体过大报错时自动自愈重建。如需主动限制单会话图片内存占用可填正整数。"
           }
         }
       },
@@ -246,6 +246,18 @@
           "zh": {
             "name": "单轮最多同步跨会话增量条数",
             "hint": "防止其他群突然刷屏导致单轮增量过长，优先保留最新 N 条。默认：12。"
+          }
+        }
+      },
+      "reset_on_ksm_summary": {
+        "type": "switch",
+        "name": "Reset ACP ledger on KSM [前情摘要] compaction",
+        "default": false,
+        "hint": "Off by default: keeps warm ACP cache intact when KSM runs periodic background summarization (the warm ledger already holds the full verbatim history). Turn on only if you want KSM summaries to force-reset the ACP session.",
+        "locales": {
+          "zh": {
+            "name": "跟随 KSM 前情摘要强制重置账本",
+            "hint": "默认关闭：KSM 后台自动压缩生成 [前情摘要] 时不打断当前 ACP 缓存（活账本里本来就有完整原话，直接保活更省更快）。仅在你希望每次 KSM 压缩都强制冷启重开时打开。"
           }
         }
       },

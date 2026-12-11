@@ -40,8 +40,9 @@
 - **严格追加会话账本（Append-Only Ledger）**：为每个聊天会话（群聊/私聊隔离）维护严格只追加的发送账本，彻底屏蔽滑动窗口、临时 `<system_reminder>` 丢弃与 `add_message_ids` 改写对 ACP 活会话的破坏。
 - **完整无损兼容 `kira_session_merger`（KSM）**：
   - 其他群/私聊新聊的内容、以及 KSM 偷看池 `[msg_type: peek]` 消息，会以**增量块**自动附在本轮末尾，**不破坏前面的 Prompt Cache，也不丢失任何跨会话记忆**。
-  - 自动识别 KSM 的硬重开摘要（`[前情摘要|系统注入]`）与跨会话路由（`route_hop`），无缝同步重置账本。
+  - KSM 后台自动压缩生成 `[前情摘要|系统注入]` 时默认**不强制打断**当前 ACP 活会话缓存（因为活账本里已保留完整原话，直接继续保活更快更省；如需跟随重置也可在高级设置中手动开启 `reset_on_ksm_summary`）。
   - 上一轮机器人发出的 `message_id` 也会以轻量备注增量告知模型，**不影响撤回/引用自己消息**。
+- **零人为打断 + 上游超限自动自愈（v1.2.0 升级）**：默认全放开（不按空闲时间、轮数、字符数、图片大小或 KSM 后台摘要提前打断缓存），最大程度吃满云端长效缓存与 Magpie 10 分钟活进程 / 6 小时恢复窗口；仅当上游真正返回上下文超限 / 请求体过大（413）时自动重建账本自愈（普通 429 限流或网络波动不动账本，重试照样命中缓存）。老版本升级时自动完成一次性配置迁移。
 - **独立侧边栏 WebUI 控制台（v1.1.0 新增）**：在 KiraAI WebUI 左侧菜单提供 **`ACP 缓存`** 专属页面，实时查看平均缓存命中率、会话保活复用率、活跃会话账本列表、最近 30 条请求详情与熔断器状态；支持一键切换思考档位、热开关核心选项、单会话/全量手动重置，且修改配置时不丢失已热身缓存。
 - **多档思考力度真实可切**：侧边栏控制台与插件配置页均支持 `default`（默认，走 Magpie/模型默认不做覆盖）、`minimal`、`low`、`medium`、`high`、`xhigh`，点击/保存即热生效。
 - **修复流式缓存统计**：自动合并 Anthropic SSE `message_delta` 中的 `input_tokens` 与 `cache_read_input_tokens`，让 KiraAI 控制台日志和 `KiraAI_token_stats_plugin` 都能看到真实缓存命中率。
@@ -95,12 +96,13 @@
 | ② 思考档位 | `thinking_effort` | `default` | `default` / `minimal` / `low` / `medium` / `high` / `xhigh` |
 | | `apply_effort_to_non_im` | `false` | 默认仅对主聊天生效，不影响子代理/摘要/提取等后台调用 |
 | ③ 会话账本与 KSM | `enable_ledger` | `true` | 严格追加会话账本（核心缓存引擎） |
-| | `max_cached_turns` | `25` | 连续命中缓存 N 轮后平滑重置开启新周期（防上下文无限增长） |
-| | `idle_reset_seconds` | `300` | 会话空闲超 N 秒自动重置（对齐 5 分钟缓存 TTL，`0`=不限制） |
-| | `max_ledger_chars` | `180000` | 账本安全字符上限 |
-| | `max_media_mb` | `8` | 单会话账本图片内存上限（MB），防内存暴涨 |
+| | `max_cached_turns` | `0` | 单周期最大缓存轮数（`0` = 不限制，默认全放开吃满缓存；可手动设 ≥2） |
+| | `idle_reset_seconds` | `0` | 空闲自动重置秒数（`0` = 关闭，默认不误杀云端长效缓存与 Magpie 10 分钟活进程） |
+| | `max_ledger_chars` | `0` | 账本字符上限（`0` = 不限制，依赖上游真超限时自动自愈） |
+| | `max_media_mb` | `0` | 单会话图片内存上限 MB（`0` = 不限制，遇上游 413 自动自愈） |
 | | `ksm_delta_sync` | `true` | 将 KSM 跨会话 / 偷看池新消息作为增量块同步，既保留记忆又不破缓存 |
 | | `ksm_delta_max_items` | `12` | 单轮最多同步的跨会话增量条数 |
+| | `reset_on_ksm_summary` | `false` | 默认关闭：KSM 后台生成 `[前情摘要]` 时不打断当前活缓存；需要时可手动开启 |
 | | `sync_reply_message_ids` | `true` | 增量告知模型上一轮回复的 `message_id`，不改写历史原文 |
 | ④ 统计与诊断 | `fix_anthropic_stream_usage` | `true` | 修复 Anthropic 流式 `message_delta` 漏读缓存计数 |
 | | `debug_log` | `false` | 打印每轮命中/重置原因、KSM 增量条数等详细日志 |
@@ -145,3 +147,24 @@ python data/plugins/kira_magpie_acp_cache/tests/test_acp_cache.py
 ## License
 
 详见仓库根目录 [LICENSE](LICENSE) — Author: `znq19`
+
+---
+
+<details>
+<summary><b>更新日志 / Changelog（点击展开）</b></summary>
+
+### v1.2.0
+- **最大化缓存命中（默认全放开）**：`idle_reset_seconds`、`max_cached_turns`、`max_ledger_chars`、`max_media_mb` 默认值统一调整为 `0`（不限制），彻底避免提前打断云端长效隐式缓存与 Magpie `agy-cli` 10 分钟活进程 / 6 小时恢复窗口；所有阈值仍保留在高级设置中按需可调。
+- **KSM 后台摘要不中断缓存**：新增 `reset_on_ksm_summary` 开关（默认关闭），KSM 后台自动压缩生成 `[前情摘要|系统注入]` 时不再强制冷启重置，且不重复把摘要塞进增量块。
+- **上游超限自动自愈**：当上游真正返回上下文超长或请求体过大（HTTP 413 / token limit）错误时，自动标记该会话在下一轮平滑重建账本；普通 429 限流或网络超时不动账本，重试继续命中缓存。
+- **一次性自动配置迁移**：从 `v1.0.x` / `v1.1.x` 升级时通过 KiraAI 官方 `update_plugin_config` 通道自动将旧重置阈值统一迁移至新默认（原子标记文件保证仅执行一次，绝不覆盖后续手动修改，完整保留思考档位、前缀、排除项等其它配置）。
+
+### v1.1.0
+- **独立侧边栏 WebUI 控制台**：新增左侧导航栏 **`ACP 缓存`** 中控台（`@register.page` + 5 个鉴权管理 API），支持环形缓存命中率仪表盘、近期 24 轮趋势柱状图、智能诊断横幅、6 档思考力度热切矩阵、KiraAI 模型自动纳管雷达、活跃会话监控、单会话/全量重置、一键复制诊断摘要与折叠式高级设置抽屉。
+- **定制图标**：重绘侧边栏反重力轨道环 + 缓存闪电 `icon.svg`（自适应浅/深色主题）；修复概览页小卡片回退为默认 Box 图标的问题，升级为 `TrendCharts` + `Cpu` 双卡片。
+- **零 LLM 工具**：移除不必要的 LLM 工具，不占用任何工具 Token 预算。
+
+### v1.0.0
+- 首个正式发布版本：实现严格追加 ACP 会话账本、Magpie `agy-cli/*` 自动识别、KSM 跨会话 / 偷看池增量同步、`message_id` 轻量增量同步、Anthropic SSE `message_delta` 缓存统计修复、多档思考力度切换、`kira_accelerator` / `midflight_message_plugin` / `kira_plugin_kiraos` 全兼容、热重载无损保活与传输层熔断保护。
+
+</details>
