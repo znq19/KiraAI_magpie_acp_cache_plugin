@@ -1,4 +1,4 @@
-/* API client for KiraAI kira_magpie_acp_cache sidebar dashboard. */
+/* API client for KiraAI kira_magpie_acp_cache sidebar Command Deck. */
 (function (global) {
   "use strict";
 
@@ -27,6 +27,7 @@
   }
 
   global.ACPCacheApi = {
+    avatarUrl: API_BASE + "/avatar",
     getStatus: function () {
       return requestJson("/status", { method: "GET" });
     },

@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <polygon points="12 2 20 6.5 20 15.5 12 20 4 15.5 4 6.5 12 2" />
-  <polyline points="12 20 12 11 20 6.5" />
-  <line x1="4" y1="6.5" x2="12" y2="11" />
-  <path d="M13.5 5.5 9.8 11h3.2l-1.5 5.2 4.2-6h-3.1l.9-4.7z" fill="currentColor" stroke="none" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Antigravity orbital ring + cache lightning bolt (no box geometry; adapts via currentColor) -->
+  <path d="M5.2 15.8C2.4 15.6 1.8 13.7 3.7 11.4c1.7-2 5.2-3.9 9.1-4.8 4.4-1 8.1-.5 8.9 1.3.8 1.9-1.9 4.5-6.2 6.2" />
+  <path d="M13.6 2.8 7.8 12.2h4.4l-1.8 9 6-9.6h-4.3l1.5-8.8Z" fill="currentColor" stroke="none" />
+  <circle cx="19.5" cy="5.2" r="1.35" fill="currentColor" stroke="none" />
 </svg>

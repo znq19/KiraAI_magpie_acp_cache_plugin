@@ -955,7 +955,9 @@ def test_sidebar_webui_page_assets_and_bindings():
     manifest = json.loads((PLUGIN_DIR / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["version"] == "1.1.0"
     assert (PLUGIN_DIR / "icon.svg").is_file()
-    assert "<svg" in (PLUGIN_DIR / "icon.svg").read_text(encoding="utf-8")
+    svg_text = (PLUGIN_DIR / "icon.svg").read_text(encoding="utf-8")
+    assert "<svg" in svg_text and "currentColor" in svg_text
+    assert "<style" not in svg_text.lower() and "style=" not in svg_text.lower()
 
     for rel in (
         "web/index.html",
@@ -977,8 +979,13 @@ def test_sidebar_webui_page_assets_and_bindings():
     assert page_decl["menu"] is not None
     assert page_decl["menu"].icon == "icon.svg"
     assert page_decl["menu"].label["zh"] == "ACP 缓存"
-    assert len(comp.api_routes) == 4
-    assert len(comp.widgets) == 1
+    assert len(comp.api_routes) == 5
+    assert len(comp.widgets) == 2
+
+    # Verify every Overview widget uses an icon explicitly present in KiraAI's iconMap.ts (never Box fallback!)
+    valid_overview_icons = {"TrendCharts", "Cpu"}
+    widget_icons = {w["icon"] for w in comp.widgets}
+    assert widget_icons == valid_overview_icons, f"unexpected widget icons: {widget_icons}"
 
     plugin = MagpieACPCachePlugin(SimpleNamespace(event_bus=None), {})
     page_obj = plugin.page_dashboard()
@@ -1011,6 +1018,7 @@ def test_sidebar_webui_page_assets_and_bindings():
     bindings.register_pages(pid)
 
     route_paths = {getattr(r, "path", "") for r in app.routes}
+    assert "/api/plugin/kira_magpie_acp_cache/avatar" in route_paths
     assert "/api/plugin/kira_magpie_acp_cache/status" in route_paths
     assert "/api/plugin/kira_magpie_acp_cache/reset" in route_paths
     assert "/api/plugin/kira_magpie_acp_cache/breaker/reset" in route_paths
@@ -1058,12 +1066,39 @@ def test_webui_api_endpoints_and_settings_hot_reload():
                 "debug_log": False,
             },
         }
+        class _FakeProviderMgr:
+            def get_all_providers(self):
+                return {"p_magpie": SimpleNamespace(), "p_other": SimpleNamespace()}
+
+            def get_provider_info(self, pid):
+                if pid == "p_magpie":
+                    return SimpleNamespace(
+                        provider_name="Local Magpie",
+                        provider_config={"base_url": "http://127.0.0.1:3425"},
+                    )
+                return SimpleNamespace(
+                    provider_name="Cloud API",
+                    provider_config={"base_url": "https://api.example.com"},
+                )
+
+            def get_models(self, pid):
+                if pid == "p_magpie":
+                    return {"llm": {"m1": {"model_name": "agy-cli/gemini-4-hydrogen"}}}
+                return {"llm": {"m2": {"model_name": "gpt-4.1-mini"}}}
+
         fake_mgr = _FakePluginMgr(initial_cfg)
-        ctx = SimpleNamespace(event_bus=None, plugin_mgr=fake_mgr)
+        ctx = SimpleNamespace(
+            event_bus=None, plugin_mgr=fake_mgr, provider_mgr=_FakeProviderMgr()
+        )
         plugin = MagpieACPCachePlugin(ctx, initial_cfg)
         await plugin.initialize()
 
         try:
+            # Avatar endpoint serves custom PNG icon
+            avatar_resp = await plugin.api_avatar()
+            assert avatar_resp.media_type == "image/png"
+            assert avatar_resp.body.startswith(b"\x89PNG")
+
             # Seed one active session and one event
             key = ("qq:dm:webui_1", "prov_a", "http://127.0.0.1:3425")
             plan = plugin.ledger.prepare(
@@ -1093,11 +1128,18 @@ def test_webui_api_endpoints_and_settings_hot_reload():
             assert status["version"] == "1.1.0"
             assert status["summary"]["active_sessions"] == 1
             assert status["summary"]["avg_cache_hit_rate"] == 85.0
+            assert status["summary"]["usage_cache_read_total"] == 8500
             assert len(status["sessions"]) == 1
             assert status["sessions"][0]["sid"] == "qq:dm:webui_1"
             assert len(status["recent_events"]) == 1
             assert status["recent_events"][0]["hit_rate"] == 85.0
             assert len(status["health"]) == 4
+            assert len(status["matched_models"]) == 2
+            assert status["matched_models"][0]["model_name"] == "agy-cli/gemini-4-hydrogen"
+            assert status["matched_models"][0]["matched"] is True
+            assert status["matched_models"][1]["matched"] is False
+            assert "85.0%" in plugin.widget_acp_cache_rate()
+            assert "1 活跃" in plugin.widget_acp_sessions_effort()
 
             # Trip a breaker and reset it via API
             plugin.patches._handles[0].breaker.record_failure(RuntimeError("boom"))
@@ -1108,15 +1150,23 @@ def test_webui_api_endpoints_and_settings_hot_reload():
             assert ok_br["ok"] is True
             assert plugin.patches.health()[0]["consecutive_failures"] == 0
 
-            # Settings API: switch effort and max_cached_turns without clobbering untouched fields
+            # Settings API: switch effort, thresholds, and custom lists without clobbering untouched fields
             bad_eff = await plugin.api_settings({"thinking_effort": "ultra_mega"})
             assert bad_eff["ok"] is False
             ok_set = await plugin.api_settings(
-                {"thinking_effort": "low", "max_cached_turns": 40, "debug_log": True}
+                {
+                    "thinking_effort": "low",
+                    "max_cached_turns": 40,
+                    "max_ledger_chars": 220000,
+                    "extra_provider_keywords": "magpie-agy, custom-route",
+                    "debug_log": True,
+                }
             )
             assert ok_set["ok"] is True and ok_set["persisted"] is True
             assert ok_set["settings"]["thinking_effort"] == "low"
             assert ok_set["settings"]["max_cached_turns"] == 40
+            assert ok_set["settings"]["max_ledger_chars"] == 220000
+            assert ok_set["settings"]["extra_provider_keywords"] == ["magpie-agy", "custom-route"]
             assert ok_set["settings"]["debug_log"] is True
             # Untouched fields inside both touched and untouched sections survived!
             assert fake_mgr.plugin_configs["kira_magpie_acp_cache"]["section_general"]["model_prefixes"] == [

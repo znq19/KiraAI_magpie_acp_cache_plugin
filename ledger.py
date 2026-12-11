@@ -841,4 +841,6 @@ class ACPSessionLedger:
             "avg_cache_hit_rate": avg_cache_rate,
             "last_cache_hit_rate": self.stats["last_cache_hit_rate"],
             "usage_samples": self.stats["usage_samples"],
+            "usage_input_total": usage_in,
+            "usage_cache_read_total": usage_cached,
         }

@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from core.agent.message import provider_message_dict
@@ -26,6 +27,7 @@ from .matcher import (
     PluginSettings,
     apply_anthropic_effort,
     apply_openai_effort,
+    describe_target_match,
     is_target_client,
     normalize_base_url,
     resolve_target_effort,
@@ -751,6 +753,10 @@ class MagpieACPCachePlugin(BasePlugin):
             "enabled": s.enabled,
             "auto_detect": s.auto_detect,
             "model_prefixes": list(s.model_prefixes),
+            "extra_provider_keywords": list(s.extra_provider_keywords),
+            "extra_base_urls": list(s.extra_base_urls),
+            "exclude_models": list(s.exclude_models),
+            "exclude_providers": list(s.exclude_providers),
             "thinking_effort": s.thinking_effort,
             "apply_effort_to_non_im": s.apply_effort_to_non_im,
             "enable_ledger": s.enable_ledger,
@@ -765,6 +771,79 @@ class MagpieACPCachePlugin(BasePlugin):
             "debug_log": s.debug_log,
         }
 
+    def _inspect_configured_models(self) -> list[dict[str, Any]]:
+        """Read-only scan of configured KiraAI LLM models and their match status."""
+        out: list[dict[str, Any]] = []
+        try:
+            mgr = getattr(self.ctx, "provider_mgr", None) or getattr(
+                self.ctx, "provider_manager", None
+            )
+            if mgr is None:
+                return out
+            get_all = getattr(mgr, "get_all_providers", None)
+            if not callable(get_all):
+                return out
+            providers = get_all() or {}
+            for pid, prov in providers.items():
+                pid_str = str(pid or "")
+                pname = pid_str
+                base_url = ""
+                try:
+                    info = mgr.get_provider_info(pid_str)
+                    if info is not None:
+                        pname = str(getattr(info, "provider_name", None) or pid_str)
+                        pcfg = getattr(info, "provider_config", None) or getattr(
+                            info, "config", None
+                        )
+                        if isinstance(pcfg, dict):
+                            base_url = str(pcfg.get("base_url", "") or "")
+                except Exception:
+                    pass
+                if not base_url:
+                    pcfg = getattr(prov, "provider_config", None) or getattr(
+                        prov, "config", None
+                    )
+                    if isinstance(pcfg, dict):
+                        base_url = str(pcfg.get("base_url", "") or "")
+
+                models = None
+                gm = getattr(mgr, "get_models", None)
+                if callable(gm):
+                    try:
+                        models = gm(pid_str)
+                    except Exception:
+                        models = None
+                if not isinstance(models, dict):
+                    models = getattr(prov, "models", None) or {}
+                llm_models = models.get("llm") if isinstance(models, dict) else None
+                if not isinstance(llm_models, dict):
+                    continue
+                for mid, entry in llm_models.items():
+                    mname = (
+                        str(entry.get("model_name") or mid)
+                        if isinstance(entry, dict)
+                        else str(mid)
+                    )
+                    matched, reason = describe_target_match(
+                        mname, pname, base_url, self.settings
+                    )
+                    out.append(
+                        {
+                            "provider_id": pid_str,
+                            "provider_name": pname,
+                            "model_id": str(mid),
+                            "model_name": mname,
+                            "base_url": normalize_base_url(base_url),
+                            "matched": bool(self.settings.enabled and matched),
+                            "would_match": matched,
+                            "reason": reason,
+                        }
+                    )
+        except Exception as exc:
+            logger.debug("[magpie-acp-cache] model scan skipped: %s", exc)
+        out.sort(key=lambda item: (not item["would_match"], item["provider_name"], item["model_name"]))
+        return out
+
     @register.page(
         "/index",
         auth=True,
@@ -777,6 +856,20 @@ class MagpieACPCachePlugin(BasePlugin):
     def page_dashboard(self) -> PluginPage:
         return PluginPage.from_folder("./web")
 
+    @register.api(method="GET", path="/avatar", auth=True)
+    async def api_avatar(self):
+        from fastapi import HTTPException
+        from fastapi.responses import Response
+
+        icon_path = Path(__file__).resolve().parent / "icon.png"
+        if not icon_path.is_file():
+            raise HTTPException(status_code=404, detail="avatar not found")
+        return Response(
+            content=icon_path.read_bytes(),
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     @register.api(method="GET", path="/status", auth=True)
     async def api_status(self) -> dict[str, Any]:
         return {
@@ -787,6 +880,7 @@ class MagpieACPCachePlugin(BasePlugin):
             "recent_events": self.ledger.recent_events(),
             "health": self.patches.health(),
             "settings": self._serialize_settings(self.settings),
+            "matched_models": self._inspect_configured_models(),
             "valid_efforts": list(VALID_EFFORTS),
         }
 
@@ -877,12 +971,29 @@ class MagpieACPCachePlugin(BasePlugin):
 
         changed_sections: set[str] = set()
 
+        def _parse_str_list(raw: Any) -> list[str]:
+            if isinstance(raw, str):
+                return [s.strip() for s in raw.replace("\r", "\n").replace(",", "\n").split("\n") if s.strip()]
+            if isinstance(raw, list):
+                return [str(s).strip() for s in raw if str(s).strip()]
+            return []
+
         if "enabled" in data:
             sec_gen["enabled"] = bool(data["enabled"])
             changed_sections.add("section_general")
         if "auto_detect" in data:
             sec_gen["auto_detect"] = bool(data["auto_detect"])
             changed_sections.add("section_general")
+        for list_key in (
+            "model_prefixes",
+            "extra_provider_keywords",
+            "extra_base_urls",
+            "exclude_models",
+            "exclude_providers",
+        ):
+            if list_key in data:
+                sec_gen[list_key] = _parse_str_list(data[list_key])
+                changed_sections.add("section_general")
 
         if "thinking_effort" in data:
             effort = str(data["thinking_effort"] or "").strip().lower()
@@ -897,20 +1008,20 @@ class MagpieACPCachePlugin(BasePlugin):
         if "enable_ledger" in data:
             sec_ledger["enable_ledger"] = bool(data["enable_ledger"])
             changed_sections.add("section_ledger")
-        if "max_cached_turns" in data:
-            try:
-                val = int(data["max_cached_turns"])
-            except (TypeError, ValueError):
-                return {"ok": False, "error": "invalid max_cached_turns"}
-            sec_ledger["max_cached_turns"] = max(2, min(200, val))
-            changed_sections.add("section_ledger")
-        if "idle_reset_seconds" in data:
-            try:
-                val = int(data["idle_reset_seconds"])
-            except (TypeError, ValueError):
-                return {"ok": False, "error": "invalid idle_reset_seconds"}
-            sec_ledger["idle_reset_seconds"] = max(0, min(86400, val))
-            changed_sections.add("section_ledger")
+        for int_key, lo, hi in (
+            ("max_cached_turns", 2, 200),
+            ("idle_reset_seconds", 0, 86400),
+            ("max_ledger_chars", 10_000, 2_000_000),
+            ("max_media_mb", 1, 128),
+            ("ksm_delta_max_items", 1, 60),
+        ):
+            if int_key in data:
+                try:
+                    val = int(data[int_key])
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": f"invalid {int_key}"}
+                sec_ledger[int_key] = max(lo, min(hi, val))
+                changed_sections.add("section_ledger")
         if "ksm_delta_sync" in data:
             sec_ledger["ksm_delta_sync"] = bool(data["ksm_delta_sync"])
             changed_sections.add("section_ledger")
@@ -960,11 +1071,14 @@ class MagpieACPCachePlugin(BasePlugin):
             "settings": self._serialize_settings(self.settings),
         }
 
-    # ── Overview Dashboard Widget ────────────────────────────────────
+    # ── Overview Dashboard Widgets ───────────────────────────────────
+    # Note: KiraAI's OverviewView resolves widget icons strictly against
+    # webui/frontend/src/utils/iconMap.ts (unknown names fall back to Box).
+    # Both "TrendCharts" and "Cpu" are registered icons in iconMap.ts.
 
     @register.widget(
-        label={"zh": "ACP 缓存复用率", "en": "ACP Cache Reuse"},
-        icon="Lightning",
+        label={"zh": "ACP 缓存命中率", "en": "ACP Cache Hit Rate"},
+        icon="TrendCharts",
         color="green",
         order=65,
         size="small",
@@ -972,5 +1086,20 @@ class MagpieACPCachePlugin(BasePlugin):
     def widget_acp_cache_rate(self) -> str:
         snap = self.ledger.summary()
         if snap["avg_cache_hit_rate"] is not None:
-            return f"{snap['avg_cache_hit_rate']:.1f}% ({snap['warm_hits']}/{snap['total_requests']})"
-        return f"{snap['session_reuse_rate']:.1f}% ({snap['active_sessions']} active)"
+            return f"{snap['avg_cache_hit_rate']:.1f}% · {snap['warm_hits']}/{snap['total_requests']}"
+        if snap["total_requests"] > 0:
+            return f"{snap['session_reuse_rate']:.1f}% · {snap['warm_hits']}/{snap['total_requests']}"
+        return "待命中 · 0 轮"
+
+    @register.widget(
+        label={"zh": "ACP 保活 · 档位", "en": "ACP Sessions · Effort"},
+        icon="Cpu",
+        color="purple",
+        order=66,
+        size="small",
+    )
+    def widget_acp_sessions_effort(self) -> str:
+        if not self.settings.enabled:
+            return "已停用"
+        snap = self.ledger.summary()
+        return f"{snap['active_sessions']} 活跃 · {self.settings.thinking_effort}"
