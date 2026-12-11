@@ -39,10 +39,37 @@ from .patches import CircuitBreaker, PatchRegistry, install_patch
 from .stream_usage import stream_anthropic_with_merged_usage
 
 PLUGIN_ID = "kira_magpie_acp_cache"
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
 _CTX_ATTR = "_kira_magpie_acp_ctx"
+_ACTIVE_OWNER_ATTR = "__kira_magpie_acp_active__"
 _RELOAD_HANDOFF_TTL = 15.0
 _RELOAD_HANDOFF: tuple[float, ACPSessionLedger] | None = None
+
+
+def _current_task_id() -> int:
+    try:
+        task = asyncio.current_task()
+        return id(task) if task is not None else 0
+    except RuntimeError:
+        return 0
+
+
+def _resolve_active_owner(client_self: Any) -> Any | None:
+    """Resolve the currently live plugin instance from the patched client class.
+
+    Why this matters:
+        KiraAI's ProviderManager.get_model_client() binds client.chat_stream and
+        client.chat as instance attributes via _guard_model_call(), and plugins
+        such as kira_accelerator cache those client instances in _proxy_cache
+        across hot-reloads. Looking up the live owner on the client class ensures
+        even cached bound methods seamlessly dispatch to the newly reloaded plugin
+        instance instead of turning into dead passthroughs after a config save or
+        in-process plugin update.
+    """
+    owner = getattr(type(client_self), _ACTIVE_OWNER_ATTR, None)
+    if owner is None or getattr(owner, "_terminated", False):
+        return None
+    return owner
 
 
 class MagpieACPCachePlugin(BasePlugin):
@@ -56,6 +83,8 @@ class MagpieACPCachePlugin(BasePlugin):
         self._terminated = False
         self._session_deleted_handler = None
         self._migration_task: asyncio.Task[Any] | None = None
+        self._patched_classes: list[type] = []
+        self._in_flight_calls: set[tuple[int, int]] = set()
 
     def _resolve_data_dir(self) -> Path | None:
         getter = getattr(self.ctx, "get_plugin_data_dir", None)
@@ -104,6 +133,7 @@ class MagpieACPCachePlugin(BasePlugin):
             restored = self.ledger.summary()["active_sessions"]
 
         self._install_patches()
+        self._evict_stale_proxy_caches()
         self._subscribe_session_events()
 
         # Schedule strictly one-time v1.2.0 config migration outside initialize()
@@ -142,6 +172,16 @@ class MagpieACPCachePlugin(BasePlugin):
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
         self._unsubscribe_session_events()
+        for cls in self._patched_classes:
+            if getattr(cls, _ACTIVE_OWNER_ATTR, None) is self:
+                try:
+                    delattr(cls, _ACTIVE_OWNER_ATTR)
+                except Exception:
+                    try:
+                        setattr(cls, _ACTIVE_OWNER_ATTR, None)
+                    except Exception:
+                        pass
+        self._patched_classes.clear()
         self.patches.uninstall_all()
         active = self.ledger.summary()["active_sessions"]
         has_state = (
@@ -231,11 +271,14 @@ class MagpieACPCachePlugin(BasePlugin):
 
     def _install_patches(self) -> None:
         installed: list[str] = []
+        self._patched_classes = []
         try:
             from core.provider.src.anthropic.model_clients import (
                 AnthropicCompatibleLLMClient,
             )
 
+            setattr(AnthropicCompatibleLLMClient, _ACTIVE_OWNER_ATTR, self)
+            self._patched_classes.append(AnthropicCompatibleLLMClient)
             self.patches.add(
                 install_patch(
                     "anthropic.chat_stream",
@@ -261,6 +304,8 @@ class MagpieACPCachePlugin(BasePlugin):
         try:
             from core.provider.openai_compatible import OpenAICompatibleLLMClient
 
+            setattr(OpenAICompatibleLLMClient, _ACTIVE_OWNER_ATTR, self)
+            self._patched_classes.append(OpenAICompatibleLLMClient)
             self.patches.add(
                 install_patch(
                     "openai.chat_stream",
@@ -284,6 +329,53 @@ class MagpieACPCachePlugin(BasePlugin):
             logger.warning("[magpie-acp-cache] OpenAI client unavailable: %s", exc)
 
         logger.debug("[magpie-acp-cache] transport hooks installed: %s", installed)
+
+    def _evict_stale_proxy_caches(self) -> int:
+        """Refresh cached LLMClientProxy shells in kira_accelerator on reload/upgrade.
+
+        ProviderManager.get_model_client() binds client.chat_stream as an instance
+        attribute, and kira_accelerator caches those client shells in _proxy_cache.
+        Clearing matching entries here forces an immediate re-bind to our dynamic
+        wrapper (rescuing running processes upgraded from v1.0–v1.2.0 without a
+        full KiraAI restart) while leaving HTTP connection pools untouched.
+        """
+        if not self._patched_classes:
+            return 0
+        accel = None
+        getter = getattr(self.ctx, "get_plugin_inst", None)
+        if callable(getter):
+            try:
+                accel = getter("kira_accelerator")
+            except Exception:
+                accel = None
+        if accel is None:
+            mgr = getattr(self.ctx, "plugin_mgr", None)
+            mgr_get = getattr(mgr, "get_plugin_inst", None) if mgr is not None else None
+            if callable(mgr_get):
+                try:
+                    accel = mgr_get("kira_accelerator")
+                except Exception:
+                    accel = None
+        cache = getattr(accel, "_proxy_cache", None) if accel is not None else None
+        if not isinstance(cache, dict) or not cache:
+            return 0
+        patched_tuple = tuple(self._patched_classes)
+        evicted = 0
+        for key in list(cache.keys()):
+            try:
+                proxy = cache.get(key)
+                wrapped = getattr(proxy, "_wrapped", proxy)
+                if isinstance(wrapped, patched_tuple):
+                    cache.pop(key, None)
+                    evicted += 1
+            except Exception:
+                continue
+        if evicted:
+            logger.info(
+                "[magpie-acp-cache] refreshed %d cached LLM proxy(s) in kira_accelerator",
+                evicted,
+            )
+        return evicted
 
     # ── Ledger helpers ───────────────────────────────────────────────
 
@@ -414,31 +506,59 @@ class MagpieACPCachePlugin(BasePlugin):
             )
         return out
 
-    # ── Anthropic wrappers ───────────────────────────────────────────
+    # ── Anthropic wrappers (dynamic live-owner dispatch) ────────────
 
-    def _make_anthropic_stream_factory(self, original, breaker: CircuitBreaker):
-        plugin = self
-
+    def _make_anthropic_stream_factory(self, original, fallback_breaker: CircuitBreaker):
         async def wrapped_chat_stream(client_self, request: LLMRequest, **kwargs: Any):
-            if (
-                plugin._terminated
-                or breaker.should_bypass()
-                or not is_target_client(client_self, plugin.settings)
-            ):
+            active = _resolve_active_owner(client_self)
+            if active is None:
                 async for chunk in original(client_self, request, **kwargs):
                     yield chunk
                 return
+            call_key = (id(client_self), _current_task_id())
+            in_flight = getattr(active, "_in_flight_calls", None)
+            if isinstance(in_flight, set) and call_key in in_flight:
+                async for chunk in original(client_self, request, **kwargs):
+                    yield chunk
+                return
+            breaker = active.patches.get_breaker("anthropic.chat_stream") or fallback_breaker
+            async for chunk in active._exec_anthropic_stream(
+                client_self, request, original, breaker, call_key, kwargs
+            ):
+                yield chunk
 
+        return wrapped_chat_stream
+
+    async def _exec_anthropic_stream(
+        self,
+        client_self: Any,
+        request: LLMRequest,
+        original: Any,
+        breaker: CircuitBreaker,
+        call_key: tuple[int, int],
+        kwargs: dict[str, Any],
+    ):
+        if (
+            self._terminated
+            or breaker.should_bypass()
+            or not is_target_client(client_self, self.settings)
+        ):
+            async for chunk in original(client_self, request, **kwargs):
+                yield chunk
+            return
+
+        self._in_flight_calls.add(call_key)
+        try:
             plan: TurnPlan | None = None
             try:
-                plan, wire_messages = await plugin._prepare_wire_messages(
+                plan, wire_messages = await self._prepare_wire_messages(
                     client_self, request
                 )
                 body = client_self._build_request_body(
                     request, resolved_messages=wire_messages, stream=True, **kwargs
                 )
                 effort = resolve_target_effort(
-                    plugin.settings, is_im=plugin._get_im_ctx(request) is not None
+                    self.settings, is_im=self._get_im_ctx(request) is not None
                 )
                 body = apply_anthropic_effort(body, effort)
             except Exception as exc:
@@ -457,7 +577,7 @@ class MagpieACPCachePlugin(BasePlugin):
             completed = False
 
             try:
-                if plugin.settings.fix_anthropic_stream_usage:
+                if self.settings.fix_anthropic_stream_usage:
                     stream_iter = stream_anthropic_with_merged_usage(client_self, body)
                 else:
                     wire_req = copy.copy(request)
@@ -494,17 +614,17 @@ class MagpieACPCachePlugin(BasePlugin):
 
                 breaker.record_ok()
                 if final_usage:
-                    plugin.ledger.record_usage(
+                    self.ledger.record_usage(
                         final_usage.get("input_tokens"),
                         final_usage.get("cached_tokens"),
                     )
                 if plan is not None and (completed or text_parts or tool_acc):
-                    plugin.ledger.commit(
+                    self.ledger.commit(
                         plan,
                         assistant_text="".join(text_parts),
-                        tool_calls=plugin._assemble_tool_calls(tool_acc) or None,
+                        tool_calls=self._assemble_tool_calls(tool_acc) or None,
                     )
-                plugin._record_request_event(
+                self._record_request_event(
                     client=client_self,
                     plan=plan,
                     effort=effort,
@@ -516,8 +636,8 @@ class MagpieACPCachePlugin(BasePlugin):
                 )
             except BaseException as exc:
                 if plan is not None:
-                    plugin.ledger.abort(plan, exc)
-                plugin._record_request_event(
+                    self.ledger.abort(plan, exc)
+                self._record_request_event(
                     client=client_self,
                     plan=plan,
                     effort=effort,
@@ -525,30 +645,53 @@ class MagpieACPCachePlugin(BasePlugin):
                     status="error",
                 )
                 raise
+        finally:
+            self._in_flight_calls.discard(call_key)
 
-        return wrapped_chat_stream
-
-    def _make_anthropic_chat_factory(self, original, breaker: CircuitBreaker):
-        plugin = self
-
+    def _make_anthropic_chat_factory(self, original, fallback_breaker: CircuitBreaker):
         async def wrapped_chat(client_self, request: LLMRequest, **kwargs: Any) -> LLMResponse:
-            if (
-                plugin._terminated
-                or breaker.should_bypass()
-                or not is_target_client(client_self, plugin.settings)
-            ):
+            active = _resolve_active_owner(client_self)
+            if active is None:
                 return await original(client_self, request, **kwargs)
+            call_key = (id(client_self), _current_task_id())
+            in_flight = getattr(active, "_in_flight_calls", None)
+            if isinstance(in_flight, set) and call_key in in_flight:
+                return await original(client_self, request, **kwargs)
+            breaker = active.patches.get_breaker("anthropic.chat") or fallback_breaker
+            return await active._exec_anthropic_chat(
+                client_self, request, original, breaker, call_key, kwargs
+            )
 
+        return wrapped_chat
+
+    async def _exec_anthropic_chat(
+        self,
+        client_self: Any,
+        request: LLMRequest,
+        original: Any,
+        breaker: CircuitBreaker,
+        call_key: tuple[int, int],
+        kwargs: dict[str, Any],
+    ) -> LLMResponse:
+        if (
+            self._terminated
+            or breaker.should_bypass()
+            or not is_target_client(client_self, self.settings)
+        ):
+            return await original(client_self, request, **kwargs)
+
+        self._in_flight_calls.add(call_key)
+        try:
             plan: TurnPlan | None = None
             try:
-                plan, wire_messages = await plugin._prepare_wire_messages(
+                plan, wire_messages = await self._prepare_wire_messages(
                     client_self, request
                 )
                 body = client_self._build_request_body(
                     request, resolved_messages=wire_messages, **kwargs
                 )
                 effort = resolve_target_effort(
-                    plugin.settings, is_im=plugin._get_im_ctx(request) is not None
+                    self.settings, is_im=self._get_im_ctx(request) is not None
                 )
                 body = apply_anthropic_effort(body, effort)
             except Exception as exc:
@@ -568,8 +711,8 @@ class MagpieACPCachePlugin(BasePlugin):
                     response = await sdk_client.messages.create(**body)
             except AnthropicError as exc:
                 if plan is not None:
-                    plugin.ledger.abort(plan, exc)
-                plugin._record_request_event(
+                    self.ledger.abort(plan, exc)
+                self._record_request_event(
                     client=client_self,
                     plan=plan,
                     effort=effort,
@@ -579,8 +722,8 @@ class MagpieACPCachePlugin(BasePlugin):
                 raise ProviderAPIError(str(exc)) from exc
             except BaseException as exc:
                 if plan is not None:
-                    plugin.ledger.abort(plan, exc)
-                plugin._record_request_event(
+                    self.ledger.abort(plan, exc)
+                self._record_request_event(
                     client=client_self,
                     plan=plan,
                     effort=effort,
@@ -592,18 +735,18 @@ class MagpieACPCachePlugin(BasePlugin):
             elapsed = round(time.perf_counter() - start_time, 2)
             resp = client_self._parse_response(response.to_dict(), elapsed)
             breaker.record_ok()
-            plugin.ledger.record_usage(resp.input_tokens, resp.cached_tokens)
+            self.ledger.record_usage(resp.input_tokens, resp.cached_tokens)
             if plan is not None:
                 if resp.status != "error":
-                    plugin.ledger.commit(
+                    self.ledger.commit(
                         plan,
                         assistant_text=resp.text_response or "",
                         tool_calls=resp.tool_calls or None,
                     )
                 else:
                     err_info = getattr(resp, "error_message", None) or resp.text_response
-                    plugin.ledger.abort(plan, err_info)
-            plugin._record_request_event(
+                    self.ledger.abort(plan, err_info)
+            self._record_request_event(
                 client=client_self,
                 plan=plan,
                 effort=effort,
@@ -614,8 +757,8 @@ class MagpieACPCachePlugin(BasePlugin):
                 status="error" if resp.status == "error" else "ok",
             )
             return resp
-
-        return wrapped_chat
+        finally:
+            self._in_flight_calls.discard(call_key)
 
     @staticmethod
     def _model_base_extra_body(client: Any) -> dict[str, Any] | None:
@@ -629,31 +772,59 @@ class MagpieACPCachePlugin(BasePlugin):
         eb = adv.get("extra_body")
         return eb if isinstance(eb, dict) else None
 
-    # ── OpenAI-compatible wrappers (for Magpie /v1/chat/completions) ─
+    # ── OpenAI-compatible wrappers (dynamic live-owner dispatch) ────
 
-    def _make_openai_stream_factory(self, original, breaker: CircuitBreaker):
-        plugin = self
-
+    def _make_openai_stream_factory(self, original, fallback_breaker: CircuitBreaker):
         async def wrapped_chat_stream(client_self, request: LLMRequest, **kwargs: Any):
-            if (
-                plugin._terminated
-                or breaker.should_bypass()
-                or not is_target_client(client_self, plugin.settings)
-            ):
+            active = _resolve_active_owner(client_self)
+            if active is None:
                 async for chunk in original(client_self, request, **kwargs):
                     yield chunk
                 return
+            call_key = (id(client_self), _current_task_id())
+            in_flight = getattr(active, "_in_flight_calls", None)
+            if isinstance(in_flight, set) and call_key in in_flight:
+                async for chunk in original(client_self, request, **kwargs):
+                    yield chunk
+                return
+            breaker = active.patches.get_breaker("openai.chat_stream") or fallback_breaker
+            async for chunk in active._exec_openai_stream(
+                client_self, request, original, breaker, call_key, kwargs
+            ):
+                yield chunk
 
+        return wrapped_chat_stream
+
+    async def _exec_openai_stream(
+        self,
+        client_self: Any,
+        request: LLMRequest,
+        original: Any,
+        breaker: CircuitBreaker,
+        call_key: tuple[int, int],
+        kwargs: dict[str, Any],
+    ):
+        if (
+            self._terminated
+            or breaker.should_bypass()
+            or not is_target_client(client_self, self.settings)
+        ):
+            async for chunk in original(client_self, request, **kwargs):
+                yield chunk
+            return
+
+        self._in_flight_calls.add(call_key)
+        try:
             plan: TurnPlan | None = None
             try:
-                plan, wire_messages = await plugin._prepare_wire_messages(
+                plan, wire_messages = await self._prepare_wire_messages(
                     client_self, request
                 )
                 effort = resolve_target_effort(
-                    plugin.settings, is_im=plugin._get_im_ctx(request) is not None
+                    self.settings, is_im=self._get_im_ctx(request) is not None
                 )
                 call_kwargs = apply_openai_effort(
-                    dict(kwargs), effort, plugin._model_base_extra_body(client_self)
+                    dict(kwargs), effort, self._model_base_extra_body(client_self)
                 )
                 wire_req = copy.copy(request)
                 wire_req.messages = wire_messages
@@ -696,17 +867,17 @@ class MagpieACPCachePlugin(BasePlugin):
 
                 breaker.record_ok()
                 if final_usage:
-                    plugin.ledger.record_usage(
+                    self.ledger.record_usage(
                         final_usage.get("input_tokens"),
                         final_usage.get("cached_tokens"),
                     )
                 if plan is not None and (completed or text_parts or tool_acc):
-                    plugin.ledger.commit(
+                    self.ledger.commit(
                         plan,
                         assistant_text="".join(text_parts),
-                        tool_calls=plugin._assemble_tool_calls(tool_acc) or None,
+                        tool_calls=self._assemble_tool_calls(tool_acc) or None,
                     )
-                plugin._record_request_event(
+                self._record_request_event(
                     client=client_self,
                     plan=plan,
                     effort=effort,
@@ -718,8 +889,8 @@ class MagpieACPCachePlugin(BasePlugin):
                 )
             except BaseException as exc:
                 if plan is not None:
-                    plugin.ledger.abort(plan, exc)
-                plugin._record_request_event(
+                    self.ledger.abort(plan, exc)
+                self._record_request_event(
                     client=client_self,
                     plan=plan,
                     effort=effort,
@@ -727,30 +898,53 @@ class MagpieACPCachePlugin(BasePlugin):
                     status="error",
                 )
                 raise
+        finally:
+            self._in_flight_calls.discard(call_key)
 
-        return wrapped_chat_stream
-
-    def _make_openai_chat_factory(self, original, breaker: CircuitBreaker):
-        plugin = self
-
+    def _make_openai_chat_factory(self, original, fallback_breaker: CircuitBreaker):
         async def wrapped_chat(client_self, request: LLMRequest, **kwargs: Any) -> LLMResponse:
-            if (
-                plugin._terminated
-                or breaker.should_bypass()
-                or not is_target_client(client_self, plugin.settings)
-            ):
+            active = _resolve_active_owner(client_self)
+            if active is None:
                 return await original(client_self, request, **kwargs)
+            call_key = (id(client_self), _current_task_id())
+            in_flight = getattr(active, "_in_flight_calls", None)
+            if isinstance(in_flight, set) and call_key in in_flight:
+                return await original(client_self, request, **kwargs)
+            breaker = active.patches.get_breaker("openai.chat") or fallback_breaker
+            return await active._exec_openai_chat(
+                client_self, request, original, breaker, call_key, kwargs
+            )
 
+        return wrapped_chat
+
+    async def _exec_openai_chat(
+        self,
+        client_self: Any,
+        request: LLMRequest,
+        original: Any,
+        breaker: CircuitBreaker,
+        call_key: tuple[int, int],
+        kwargs: dict[str, Any],
+    ) -> LLMResponse:
+        if (
+            self._terminated
+            or breaker.should_bypass()
+            or not is_target_client(client_self, self.settings)
+        ):
+            return await original(client_self, request, **kwargs)
+
+        self._in_flight_calls.add(call_key)
+        try:
             plan: TurnPlan | None = None
             try:
-                plan, wire_messages = await plugin._prepare_wire_messages(
+                plan, wire_messages = await self._prepare_wire_messages(
                     client_self, request
                 )
                 effort = resolve_target_effort(
-                    plugin.settings, is_im=plugin._get_im_ctx(request) is not None
+                    self.settings, is_im=self._get_im_ctx(request) is not None
                 )
                 call_kwargs = apply_openai_effort(
-                    dict(kwargs), effort, plugin._model_base_extra_body(client_self)
+                    dict(kwargs), effort, self._model_base_extra_body(client_self)
                 )
                 wire_req = copy.copy(request)
                 wire_req.messages = wire_messages
@@ -766,8 +960,8 @@ class MagpieACPCachePlugin(BasePlugin):
                 resp = await original(client_self, wire_req, **call_kwargs)
             except BaseException as exc:
                 if plan is not None:
-                    plugin.ledger.abort(plan, exc)
-                plugin._record_request_event(
+                    self.ledger.abort(plan, exc)
+                self._record_request_event(
                     client=client_self,
                     plan=plan,
                     effort=effort,
@@ -777,18 +971,18 @@ class MagpieACPCachePlugin(BasePlugin):
                 raise
 
             breaker.record_ok()
-            plugin.ledger.record_usage(resp.input_tokens, resp.cached_tokens)
+            self.ledger.record_usage(resp.input_tokens, resp.cached_tokens)
             if plan is not None:
                 if resp.status != "error":
-                    plugin.ledger.commit(
+                    self.ledger.commit(
                         plan,
                         assistant_text=resp.text_response or "",
                         tool_calls=resp.tool_calls or None,
                     )
                 else:
                     err_info = getattr(resp, "error_message", None) or resp.text_response
-                    plugin.ledger.abort(plan, err_info)
-            plugin._record_request_event(
+                    self.ledger.abort(plan, err_info)
+            self._record_request_event(
                 client=client_self,
                 plan=plan,
                 effort=effort,
@@ -799,8 +993,8 @@ class MagpieACPCachePlugin(BasePlugin):
                 status="error" if resp.status == "error" else "ok",
             )
             return resp
-
-        return wrapped_chat
+        finally:
+            self._in_flight_calls.discard(call_key)
 
     # ── Sidebar WebUI Page & Management APIs ─────────────────────────
 

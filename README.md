@@ -153,6 +153,12 @@ python data/plugins/kira_magpie_acp_cache/tests/test_acp_cache.py
 <details>
 <summary><b>更新日志 / Changelog（点击展开）</b></summary>
 
+### v1.2.1
+- **彻底修复热更新 / 配置保存 / 迁移重载后与 `kira_accelerator` 共存时 Hook 失效导致 0% 缓存与面板无统计的严重 Bug**：
+  - 根因：KiraAI `ProviderManager.get_model_client()` 会把 `chat_stream` / `chat` 以实例属性绑定在客户端对象上，而 `kira_accelerator` 会把该客户端长期缓存在 `_proxy_cache` 中；此前热重载/改配置后旧实例 `_terminated=True`，缓存客户端仍指向旧包装，导致后续请求完全绕过插件（0% 缓存、30s+ 冷启、侧边栏与概览页均无统计）。
+  - 修复①：**类级活跃实例动态派发**（`__kira_magpie_acp_active__` + 同任务重入防抖）：即便旧客户端实例的绑定方法被任何插件长期缓存，热重载后仍自动无缝派发到最新活跃插件实例。
+  - 修复②：**热更新自动刷新残留代理缓存**：初始化时安全清理 `kira_accelerator._proxy_cache` 中残留的 Anthropic/OpenAI 客户端外壳（不动 HTTP 连接池），老版本原地在线更新到 `v1.2.1` 无需重启 KiraAI 即可立刻恢复 95%+ 缓存与实时面板统计。
+
 ### v1.2.0
 - **最大化缓存命中（默认全放开）**：`idle_reset_seconds`、`max_cached_turns`、`max_ledger_chars`、`max_media_mb` 默认值统一调整为 `0`（不限制），彻底避免提前打断云端长效隐式缓存与 Magpie `agy-cli` 10 分钟活进程 / 6 小时恢复窗口；所有阈值仍保留在高级设置中按需可调。
 - **KSM 后台摘要不中断缓存**：新增 `reset_on_ksm_summary` 开关（默认关闭），KSM 后台自动压缩生成 `[前情摘要|系统注入]` 时不再强制冷启重置，且不重复把摘要塞进增量块。

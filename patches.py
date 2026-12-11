@@ -253,6 +253,12 @@ class PatchRegistry:
             out.append(snap)
         return out
 
+    def get_breaker(self, name: str) -> CircuitBreaker | None:
+        for handle in self._handles:
+            if handle.name == name:
+                return handle.breaker
+        return None
+
     def reset_breaker(self, name: str | None = None) -> list[str]:
         reset_names: list[str] = []
         for handle in self._handles:
