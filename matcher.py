@@ -43,7 +43,6 @@ class PluginSettings:
     max_media_mb: int = 0
     ksm_delta_sync: bool = True
     ksm_delta_max_items: int = 0
-    reset_on_ksm_summary: bool = False
     sync_reply_message_ids: bool = True
 
     fix_anthropic_stream_usage: bool = True
@@ -92,7 +91,6 @@ class PluginSettings:
             max_media_mb=max(0, raw_media),
             ksm_delta_sync=bool(sec_ledger.get("ksm_delta_sync", True)),
             ksm_delta_max_items=max(0, raw_ksm_max),
-            reset_on_ksm_summary=bool(sec_ledger.get("reset_on_ksm_summary", False)),
             sync_reply_message_ids=bool(sec_ledger.get("sync_reply_message_ids", True)),
             fix_anthropic_stream_usage=bool(
                 sec_compat.get("fix_anthropic_stream_usage", True)

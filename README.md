@@ -40,9 +40,9 @@
 - **严格追加会话账本（Append-Only Ledger）**：为每个聊天会话（群聊/私聊隔离）维护严格只追加的发送账本，彻底屏蔽滑动窗口、临时 `<system_reminder>` 丢弃与 `add_message_ids` 改写对 ACP 活会话的破坏。
 - **完整无损兼容 `kira_session_merger`（KSM）**：
   - 其他群/私聊新聊的内容、以及 KSM 偷看池 `[msg_type: peek]` 消息，会以**增量块**自动附在本轮末尾，**不破坏前面的 Prompt Cache，也不丢失任何跨会话记忆**。
-  - KSM 后台自动压缩生成 `[前情摘要|系统注入]` 时默认**不强制打断**当前 ACP 活会话缓存（因为活账本里已保留完整原话，直接继续保活更快更省；如需跟随重置也可在高级设置中手动开启 `reset_on_ksm_summary`）。
+  - **统一跟随 KiraAI 真实会话生命周期**：原生监听 KiraAI `EventBus` 的 `session_memory_written` 与 `session_deleted` 事件。无论是 KSM `hard` 模式压缩重开、`/resum`、独立 ADS 压缩、`/reboot`，还是在 KiraAI WebUI 会话管理里手动清空/删单条/编辑历史，本插件都会**自动同步重置账本并释放 Token**；而正常每轮聊天与 KSM 多群时间线滑窗不会触发误重置，零冗余开关、零人工猜测。
   - 上一轮机器人发出的 `message_id` 也会以轻量备注增量告知模型，**不影响撤回/引用自己消息**。
-- **零人为打断 + 上游超限自动自愈（v1.2.0 升级）**：默认全放开（不按空闲时间、轮数、字符数、图片大小或 KSM 后台摘要提前打断缓存），最大程度吃满云端长效缓存与 Magpie 10 分钟活进程 / 6 小时恢复窗口；仅当上游真正返回上下文超限 / 请求体过大（413）时自动重建账本自愈（普通 429 限流或网络波动不动账本，重试照样命中缓存）。老版本升级时自动完成一次性配置迁移。
+- **零人为打断 + 上游超限自动自愈（v1.2.0 升级）**：默认全放开（不按空闲时间、轮数、字符数、图片大小提前打断缓存），最大程度吃满云端长效缓存与 Magpie 10 分钟活进程 / 6 小时恢复窗口；会话历史发生真实重写/清空/删除时自动同步重置，上游真正返回上下文超限 / 请求体过大（413）时自动重建账本自愈（普通 429 限流或网络波动不动账本，重试照样命中缓存）。老版本升级时自动完成一次性配置迁移。
 - **独立侧边栏 WebUI 控制台（v1.1.0 新增）**：在 KiraAI WebUI 左侧菜单提供 **`ACP 缓存`** 专属页面，实时查看平均缓存命中率、会话保活复用率、活跃会话账本列表、最近 30 条请求详情与熔断器状态；支持一键切换思考档位、热开关核心选项、单会话/全量手动重置，且修改配置时不丢失已热身缓存。
 - **多档思考力度真实可切**：侧边栏控制台与插件配置页均支持 `default`（默认，走 Magpie/模型默认不做覆盖）、`minimal`、`low`、`medium`、`high`、`xhigh`，点击/保存即热生效。
 - **修复流式缓存统计**：自动合并 Anthropic SSE `message_delta` 中的 `input_tokens` 与 `cache_read_input_tokens`，让 KiraAI 控制台日志和 `KiraAI_token_stats_plugin` 都能看到真实缓存命中率。
@@ -102,7 +102,6 @@
 | | `max_media_mb` | `0` | 单会话图片内存上限 MB（`0` = 不限制，遇上游 413 自动自愈） |
 | | `ksm_delta_sync` | `true` | 将 KSM 跨会话 / 偷看池新消息作为增量块同步，既保留记忆又不破缓存 |
 | | `ksm_delta_max_items` | `0` | 单轮最多同步的跨会话增量条数（`0` = 不限制，默认完整同步所有未见增量；可手动设正整数） |
-| | `reset_on_ksm_summary` | `false` | 默认关闭：KSM 后台生成 `[前情摘要]` 时不打断当前活缓存；需要时可手动开启 |
 | | `sync_reply_message_ids` | `true` | 增量告知模型上一轮回复的 `message_id`，不改写历史原文 |
 | ④ 统计与诊断 | `fix_anthropic_stream_usage` | `true` | 修复 Anthropic 流式 `message_delta` 漏读缓存计数 |
 | | `debug_log` | `false` | 打印每轮命中/重置原因、KSM 增量条数等详细日志 |
@@ -113,10 +112,10 @@
 
 | 插件 / 机制 | 兼容状态 | 说明 |
 |---|---|---|
-| **`kira_session_merger`（KSM）** | ✅ 完整兼容 | 支持跨群/私聊合并、偷看池 `[msg_type: peek]` 增量同步、硬重开摘要检测、`route_hop` 自动重置、原生媒体引用 |
+| **`kira_session_merger`（KSM）** | ✅ 完整兼容 | 支持跨群/私聊合并、偷看池 `[msg_type: peek]` 增量同步、`hard` 模式压缩重开 / `/resum` 自动同步释放 Token、原生媒体引用 |
 | **`kira_accelerator`（提速器）** | ✅ 完整兼容 | 与 `LLMClientProxy`、强制流式、抢先发送、HTTP 连接池复用的补丁点完全不冲突，任意加载顺序均可协同工作 |
 | **`kira_plugin_kiraos` / `alife_memory_z`（记忆插件）** | ✅ 完整兼容 | 完整透传静态规则与每轮被动召回记忆（`persist=False`），自动记录持久化指纹避免次轮误判重复同步 |
-| **`reboot_plugin` / 独立 ADS（`auto_delete_session`）** | ✅ 完整兼容 | 精准区分后台渐进压缩（保活缓存）与 `/reboot` / `keep_turns=0` 彻底清空重开（自动重置账本不残留旧对话） |
+| **`reboot_plugin` / 独立 ADS / WebUI 会话编辑** | ✅ 完整兼容 | 统一通过 KiraAI 原生 `session_memory_written` / `session_deleted` 事件感知所有真实会话重写、删除与清空，自动同步账本并释放 Token |
 | **`midflight_message_plugin`** | ✅ 完整兼容 | 连续步数中途消息流入（`steer` / `tool_result`）均保持同一活会话命中 |
 | **`KiraAI_token_stats_plugin`** | ✅ 增强兼容 | 修复 `message_delta` 后可准确统计真实缓存命中率与节省量 |
 | **`model-router` / `model-fallback`** | ✅ 完整兼容 | 永不原地修改 `request.messages`，主模型报错切换备用模型时零污染、零回滚风险 |
@@ -130,7 +129,7 @@
 2. **查看后台日志**：连续聊 2–3 句后，观察 KiraAI 日志：
    - 第 1 句（冷启动）：`Cached tokens: 0`
    - 第 2 句起（命中缓存）：`Cached tokens: 43xxx (Cache hit rate: 85~95%)`，耗时大幅下降！
-3. **排障模式**：如果发现某会话总是冷启动，可在配置里打开 `debug_log`，日志会清晰打印每次重置原因（如 `system_changed`、`idle_expired`、`ksm_summary_reset`、`max_turns`）。
+3. **排障模式**：如果发现某会话总是冷启动，可在配置里打开 `debug_log`，日志会清晰打印每次重置原因（如 `system_changed`、`session_memory_written`、`session_deleted`、`session_cleared`、`idle_expired`、`max_turns`）。
    - 小提示：如果频繁看到 `system_changed`，请确认 KiraAI 设置中的「动态提示词位置（`dynamic_prompt_position`）」和「记忆提示词位置（`memory_prompt_position`）」已设为 `latest_user`（KiraAI 默认值）。
 
 ---
@@ -155,8 +154,11 @@ python data/plugins/kira_magpie_acp_cache/tests/test_acp_cache.py
 <summary><b>更新日志 / Changelog（点击展开）</b></summary>
 
 ### v1.2.3
+- **统一监听 KiraAI 原生会话生命周期（取代冗余摘要猜测开关）**：
+  - 原生订阅 KiraAI `EventBus` 的 `session_memory_written`（跳过 `old_memory == new_memory` 的无变化写入）与 `session_deleted` 事件：无论是 WebUI 会话管理手动清空 / 删除单条消息 / 编辑历史，还是 KSM `hard_reset`、`/resum`、独立 ADS、`/reboot`、`kira_rhythm_Date` 等任意插件修改会话历史，本插件均自动精准重置账本并立即释放 Token；正常每轮聊天与 KSM 多群合并视图滑窗绝不误触发。
+  - 引入按会话代次计数（generation guard）与同轮事件让出机制，彻底杜绝请求飞行途中发生异步摘要写回或清空导致旧账本回写复活的竞态问题。
+  - 移除多余的 `reset_on_ksm_summary` 开关与 `summary_fp` 启发式猜测（旧配置中的该字段会自动静默忽略，升级零报错）。
 - **全面兼容 `alife_memory_z`、`kira-ai-plugin-qq-enhance2`、`sustained-chat`、`payload-defense`、`kira_rhythm_Date` 等所有使用 `persist=False` 注入 `user_prompt` 的插件**：自动记录当前轮 `persist=True` 的持久化指纹，彻底消除次轮落盘剥离临时块后把本群上轮消息误判为“未见跨会话增量”重复同步进 `<context_sync>` 的问题，零改动对方逻辑、零额外 token 浪费。
-- **修复 `reboot_plugin`（`/reboot` 默认 `memory_only` 模式）与独立 ADS 彻底清空仅留 `[前情摘要]` 时漏重置账本的问题**：精准区分“后台渐进压缩（保留了近期原话 → 继续保活缓存）”与“彻底清空重开（历史仅剩摘要、0 条非摘要原话 → 立即冷启重置账本）”，并统一支持带来源前缀的 `[前情摘要|系统注入]` 识别。
 - **补全 KSM 全部来源前缀格式识别**：兼容 `source_tag_mode = "compact"`（`[gm:123|群名]` / `[dm:123|昵称]`）与 `prefix` 补全字段（`[group_name: ...]` / `[user_nickname: ...]` / `[chat_type: ...]` / `[title: ...]`），避免指纹漂移重复同步。
 - **取消单条增量文本 500 字硬截断**：`format_delta_line` 默认不再对长跨会话消息或识图描述做隐式截断，完整保留冷会话解冻与跨群消息原文。
 

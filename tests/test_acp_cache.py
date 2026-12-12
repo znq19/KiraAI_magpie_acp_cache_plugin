@@ -49,7 +49,7 @@ if "plugins" not in sys.modules:
 
 from core.agent.message import OpenAIMessage  # noqa: E402
 from core.config.config_field import build_fields  # noqa: E402
-from core.provider.llm_model import LLMRequest, LLMResponse, LLMStreamChunk  # noqa: E402
+from core.provider.llm_model import LLMRequest, LLMResponse  # noqa: E402
 from core.provider.openai_compatible import OpenAICompatibleLLMClient  # noqa: E402
 from core.provider.src.anthropic.model_clients import (  # noqa: E402
     AnthropicCompatibleLLMClient,
@@ -57,7 +57,6 @@ from core.provider.src.anthropic.model_clients import (  # noqa: E402
 from plugins.kira_magpie_acp_cache import main as plugin_main_mod  # noqa: E402
 from plugins.kira_magpie_acp_cache.ledger import (  # noqa: E402
     ACPSessionLedger,
-    KSM_SUMMARY_MARKER,
     MAX_ACTIVE_LEDGERS,
     message_fingerprint,
 )
@@ -316,12 +315,11 @@ def test_ksm_cross_session_delta_and_hard_reset():
     assert p3.delta_count == 0
     ledger.commit(p3, assistant_text="<msg><text>嗯哼</text></msg>", now=142.0)
 
-    # By default (reset_on_ksm_summary=False), KSM's background [前情摘要|系统注入]
-    # progressive compaction (which retains recent keep>=1 turns alongside the summary)
-    # keeps the warm ACP cache intact and skips re-injecting the redundant summary.
+    # Cross-session summary from another merged group drifting into the view
+    # WITHOUT a real session_memory_written on this sid must NOT falsely bust cache.
     t4_in = [
         sys_msg,
-        {"role": "user", "content": f"{KSM_SUMMARY_MARKER} 以下是更早对话的自动摘要：聊了开黑。"},
+        {"role": "user", "content": "[前情摘要|系统注入] 以下是另一群更早对话的自动摘要：聊了开黑。"},
         {"role": "user", "content": "[message_id: 4] 好的"},
         {"role": "assistant", "content": "<msg><text>嗯哼</text></msg>"},
         {"role": "user", "content": "<system_reminder>t4</system_reminder>\n[message_id: 5] 继续"},
@@ -330,26 +328,24 @@ def test_ksm_cross_session_delta_and_hard_reset():
         key=key, sid="qq:dm:100001", turn_id="t4", resolved_messages=t4_in, settings=settings, now=160.0
     )
     assert p4.mode == "warm_hit"
-    assert p4.delta_count == 0
-    assert KSM_SUMMARY_MARKER not in p4.wire_messages[-1]["content"]
     ledger.commit(p4, assistant_text="<msg><text>继续聊</text></msg>", now=162.0)
 
-    # When explicitly enabled (reset_on_ksm_summary=True), a new KSM summary resets cleanly.
-    opt_in = PluginSettings(
-        ksm_delta_sync=True, sync_reply_message_ids=True, reset_on_ksm_summary=True
-    )
+    # When KiraAI persists a real hard reset / compaction (session_memory_written),
+    # invalidate_session() resets the ledger cleanly and records the truthful reason.
+    removed = ledger.invalidate_session("qq:dm:100001", reason="session_memory_written")
+    assert removed == 1
     t5_in = [
         sys_msg,
-        {"role": "user", "content": f"{KSM_SUMMARY_MARKER} 新一轮自动摘要：聊完开黑又继续聊。"},
+        {"role": "user", "content": "[前情摘要|系统注入] 新一轮自动摘要：聊完开黑又继续聊。"},
         {"role": "user", "content": "[message_id: 5] 继续"},
         {"role": "assistant", "content": "<msg><text>继续聊</text></msg>"},
         {"role": "user", "content": "<system_reminder>t5</system_reminder>\n[message_id: 6] 走起"},
     ]
     p5 = ledger.prepare(
-        key=key, sid="qq:dm:100001", turn_id="t5", resolved_messages=t5_in, settings=opt_in, now=180.0
+        key=key, sid="qq:dm:100001", turn_id="t5", resolved_messages=t5_in, settings=settings, now=180.0
     )
     assert p5.mode == "cold_start"
-    assert p5.reset_reason == "ksm_summary_reset"
+    assert p5.reset_reason == "session_memory_written"
 
 
 # ── 5. Tool Loop + Mid-Turn add_message_ids + Midflight Steering ────
@@ -515,7 +511,7 @@ class _FakeAnthropicStream:
         try:
             return next(self._it)
         except StopIteration:
-            raise StopAsyncIteration
+            raise StopAsyncIteration from None
 
 
 class _FakeAsyncAnthropic:
@@ -769,9 +765,11 @@ def test_idempotent_reinitialize_no_duplicate_event_bus_handlers():
             await plugin.initialize()
             await plugin.initialize()
             assert len(bus.subs.get("session_deleted", [])) == 1
+            assert len(bus.subs.get("session_memory_written", [])) == 1
         finally:
             await plugin.terminate()
         assert len(bus.subs.get("session_deleted", [])) == 0
+        assert len(bus.subs.get("session_memory_written", [])) == 0
 
     asyncio.run(_run())
 
@@ -1183,7 +1181,6 @@ def test_webui_api_endpoints_and_settings_hot_reload():
                     "idle_reset_seconds": 0,
                     "max_ledger_chars": 0,
                     "max_media_mb": 0,
-                    "reset_on_ksm_summary": False,
                     "extra_provider_keywords": "magpie-agy, custom-route",
                     "debug_log": True,
                 }
@@ -1194,7 +1191,7 @@ def test_webui_api_endpoints_and_settings_hot_reload():
             assert ok_set["settings"]["idle_reset_seconds"] == 0
             assert ok_set["settings"]["max_ledger_chars"] == 0
             assert ok_set["settings"]["max_media_mb"] == 0
-            assert ok_set["settings"]["reset_on_ksm_summary"] is False
+            assert "reset_on_ksm_summary" not in ok_set["settings"]
             assert ok_set["settings"]["extra_provider_keywords"] == ["magpie-agy", "custom-route"]
             assert ok_set["settings"]["debug_log"] is True
             # Untouched fields inside both touched and untouched sections survived!
@@ -1227,7 +1224,7 @@ def test_unlimited_defaults_and_context_overflow_self_healing():
     assert defaults.max_ledger_chars == 0
     assert defaults.max_media_mb == 0
     assert defaults.max_media_bytes == 0
-    assert defaults.reset_on_ksm_summary is False
+    assert not hasattr(defaults, "reset_on_ksm_summary")
 
     ledger = ACPSessionLedger()
     key = ("qq:dm:unlimited", "prov", "http://127.0.0.1:3425")
@@ -1362,7 +1359,7 @@ def test_v120_one_time_config_migration():
             assert res_err == "error"
             assert not marker_applied(data_dir)
 
-            # 2. Successful one-time migration sets all 4 caps to 0 + reset_on_ksm_summary=False
+            # 2. Successful one-time migration sets all 4 numeric caps to 0
             mgr = _FakeMgr(legacy_cfg)
             plug = SimpleNamespace(ctx=SimpleNamespace(plugin_mgr=mgr), plugin_cfg=legacy_cfg)
             mgr.plugin_instances["kira_magpie_acp_cache"] = plug
@@ -1375,7 +1372,7 @@ def test_v120_one_time_config_migration():
             assert migrated_ledger["max_cached_turns"] == 0
             assert migrated_ledger["max_ledger_chars"] == 0
             assert migrated_ledger["max_media_mb"] == 0
-            assert migrated_ledger["reset_on_ksm_summary"] is False
+            assert "reset_on_ksm_summary" not in migrated_ledger
             # Untouched settings preserved intact!
             assert migrated_ledger["ksm_delta_max_items"] == 20
             assert mgr.plugin_configs["kira_magpie_acp_cache"]["section_thinking"]["thinking_effort"] == "low"
@@ -1391,7 +1388,7 @@ def test_v120_one_time_config_migration():
             assert mgr.plugin_configs["kira_magpie_acp_cache"]["section_ledger"]["idle_reset_seconds"] == 900
             assert len(update_calls) == 1
 
-            # 4. Fresh install (already 0/False) only marks without triggering update_plugin_config reload
+            # 4. Fresh install (already all 0) only marks without triggering update_plugin_config reload
             fresh_dir = Path(tmpdir) / "fresh"
             fresh_cfg = {
                 "section_ledger": {
@@ -1399,7 +1396,6 @@ def test_v120_one_time_config_migration():
                     "max_cached_turns": 0,
                     "max_ledger_chars": 0,
                     "max_media_mb": 0,
-                    "reset_on_ksm_summary": False,
                 }
             }
             mgr_fresh = _FakeMgr(fresh_cfg)
@@ -1475,7 +1471,6 @@ def test_v120_one_time_config_migration():
                 assert p_new.settings.max_cached_turns == 0
                 assert p_new.settings.max_ledger_chars == 0
                 assert p_new.settings.max_media_mb == 0
-                assert p_new.settings.reset_on_ksm_summary is False
                 assert p_new.ledger.summary()["active_sessions"] == 1
                 assert p_new._migration_task is None  # Marker prevented loop!
             finally:
@@ -1713,7 +1708,6 @@ def test_v122_unlimited_ksm_delta_and_migration():
                     "max_cached_turns": 0,
                     "max_ledger_chars": 0,
                     "max_media_mb": 0,
-                    "reset_on_ksm_summary": False,
                     "ksm_delta_max_items": 12,
                 }
             }
@@ -1746,7 +1740,6 @@ def test_v122_unlimited_ksm_delta_and_migration():
                     "max_cached_turns": 25,
                     "max_ledger_chars": 180000,
                     "max_media_mb": 8,
-                    "reset_on_ksm_summary": True,
                     "ksm_delta_max_items": 12,
                 }
             }
@@ -1782,12 +1775,10 @@ def test_v123_alife_memory_reboot_ads_ksm_compact_and_no_delta_truncation():
     """Verify v1.2.3 ecosystem fixes:
     1. alife_memory_z / qq-enhance2 / sustained-chat persist=False user_prompt blocks
        are sent verbatim without causing false <context_sync> echoes on the next turn.
-    2. reboot_plugin (memory_only with [前情摘要]) & ADS full clear (keep_turns=0)
-       reset the ledger, while KSM/ADS progressive compaction (keep_turns>0) keeps warm cache.
-    3. Prefixed [前情摘要] summaries are recognized when reset_on_ksm_summary=True.
-    4. KSM source_tag_mode='compact' ([gm:123|群名]) & prefix ([group_name:...]) do not
+    2. KSM source_tag_mode='compact' ([gm:123|群名]) & prefix ([group_name:...]) do not
        trigger duplicate delta echoes.
-    5. Cold-session wake-up messages > 500 chars are synced verbatim without truncation.
+    3. Cold-session wake-up messages > 500 chars are synced verbatim without truncation.
+    4. Empty history guard (len(conv_msgs) <= 1) cleanly resets as session_cleared.
     """
     from core.prompt_manager import Prompt
 
@@ -1873,8 +1864,9 @@ def test_v123_alife_memory_reboot_ads_ksm_compact_and_no_delta_truncation():
 
     asyncio.run(_run_alife())
 
-    # 2. reboot_plugin (memory_only with summary) vs KSM/ADS progressive compaction
-    settings_keep = PluginSettings(reset_on_ksm_summary=False, ksm_delta_sync=True, ksm_delta_max_items=0)
+    # 2. KSM compact/prefix tags, cold-session long messages without truncation,
+    #    and empty-history fallback guard (len(conv_msgs) <= 1).
+    settings_keep = PluginSettings(ksm_delta_sync=True, ksm_delta_max_items=0)
     ledger = ACPSessionLedger()
     key = ("qq:gm:reboot_ads", "magpie", "http://127.0.0.1:3425/v1")
     p1 = ledger.prepare(
@@ -1889,14 +1881,13 @@ def test_v123_alife_memory_reboot_ads_ksm_compact_and_no_delta_truncation():
     )
     ledger.commit(p1, assistant_text="<msg><text>a1</text></msg>")
 
-    # 2a. Background KSM/ADS progressive compaction (keeps summary + turn 1) -> stays warm_hit!
+    # 2a. KSM prefix tag [session: ...][group_name: ...] keeps identical fingerprint (0 false deltas)
     p2 = ledger.prepare(
         key=key,
         sid="qq:gm:reboot_ads",
         turn_id="r2",
         resolved_messages=[
             {"role": "system", "content": "Persona"},
-            {"role": "user", "content": "[session: qq:gm:reboot_ads] [前情摘要|系统注入] earlier summary"},
             {"role": "user", "content": "[session: qq:gm:reboot_ads] [group_name: 测试群] turn 1"},
             {"role": "assistant", "content": "<msg><text>a1</text></msg>"},
             {"role": "user", "content": "turn 2"},
@@ -1930,40 +1921,202 @@ def test_v123_alife_memory_reboot_ads_ksm_compact_and_no_delta_truncation():
     assert "...(truncated)" not in wire_last
     ledger.commit(p3, assistant_text="<msg><text>a3</text></msg>")
 
-    # 2c. reboot_plugin (/reboot memory_only with summary) leaves ONLY [前情摘要] in history -> MUST reset!
+    # 2c. Empty history guard (len(conv_msgs) <= 1) cleanly resets as session_cleared
     p4 = ledger.prepare(
         key=key,
         sid="qq:gm:reboot_ads",
         turn_id="r4",
         resolved_messages=[
             {"role": "system", "content": "Persona"},
-            {"role": "user", "content": "[前情摘要|系统注入] fresh reboot summary"},
-            {"role": "user", "content": "fresh turn after /reboot"},
+            {"role": "user", "content": "fresh turn after empty history"},
         ],
         settings=settings_keep,
     )
     assert p4.mode == "cold_start"
     assert p4.reset_reason == "session_cleared"
-    assert len(p4.wire_messages) == 3
-    ledger.commit(p4, assistant_text="<msg><text>fresh reply</text></msg>")
+    assert len(p4.wire_messages) == 2
 
-    # 2d. Prefixed summary detected properly when reset_on_ksm_summary=True
-    settings_reset = PluginSettings(reset_on_ksm_summary=True)
-    p5 = ledger.prepare(
-        key=key,
-        sid="qq:gm:reboot_ads",
-        turn_id="r5",
-        resolved_messages=[
-            {"role": "system", "content": "Persona"},
-            {"role": "user", "content": "[session: qq:gm:reboot_ads] [前情摘要|系统注入] updated summary v2"},
-            {"role": "user", "content": "fresh turn after /reboot"},
-            {"role": "assistant", "content": "<msg><text>fresh reply</text></msg>"},
-            {"role": "user", "content": "turn after summary v2"},
-        ],
-        settings=settings_reset,
+
+def test_v123_unified_session_lifecycle_events_and_race_guard():
+    """Verify single-source-of-truth EventBus lifecycle handling:
+    1. session_memory_written with real change resets ledger (WebUI clear/edit, KSM hard_reset, ADS, /reboot).
+    2. session_memory_written no-op (old_memory == new_memory) keeps warm cache intact.
+    3. session_deleted resets ledger and records session_deleted reason.
+    4. In-flight race guard prevents stale cold_start/warm_hit commit() after concurrent invalidation or clear_all().
+    5. Same-turn queued EventBus dispatch is drained during tag_im_request before prepare().
+    6. Legacy config files containing old reset_on_ksm_summary load cleanly without errors.
+    """
+    # Legacy config key is silently ignored
+    legacy_settings = PluginSettings.from_raw(
+        {"section_ledger": {"reset_on_ksm_summary": True, "ksm_delta_max_items": 0}}
     )
-    assert p5.mode == "cold_start"
-    assert p5.reset_reason == "ksm_summary_reset"
+    assert not hasattr(legacy_settings, "reset_on_ksm_summary")
+    assert legacy_settings.ksm_delta_max_items == 0
+
+    async def _run():
+        plugin_main_mod._RELOAD_HANDOFF = None
+
+        class _AsyncEventBus:
+            def __init__(self):
+                self.subs: dict[str, list] = {}
+                self.queue: asyncio.Queue = asyncio.Queue()
+                self._task: asyncio.Task | None = None
+
+            def subscribe(self, ev, fn):
+                self.subs.setdefault(ev, []).append(fn)
+
+            def unsubscribe(self, ev, fn):
+                if ev in self.subs and fn in self.subs[ev]:
+                    self.subs[ev].remove(fn)
+
+            async def publish(self, event):
+                await self.queue.put(event)
+
+            async def _dispatch_loop(self):
+                while True:
+                    event = await self.queue.get()
+                    ev_type = getattr(event, "event_type", None)
+                    for fn in tuple(self.subs.get(ev_type, [])):
+                        asyncio.create_task(fn(event))
+
+            def start(self):
+                self._task = asyncio.create_task(self._dispatch_loop())
+
+            def stop(self):
+                if self._task is not None:
+                    self._task.cancel()
+
+        bus = _AsyncEventBus()
+        bus.start()
+        ctx = SimpleNamespace(event_bus=bus)
+        plugin = MagpieACPCachePlugin(ctx, {})
+        await plugin.initialize()
+        try:
+            await asyncio.sleep(0)  # Let dispatcher block on queue.get()
+            sid = "qq:gm:lifecycle_1"
+            key = (sid, "magpie", "http://127.0.0.1:3425/v1")
+            sys_msg = {"role": "system", "content": "Persona"}
+
+            # Seed warm ledger
+            p1 = plugin.ledger.prepare(
+                key=key,
+                sid=sid,
+                turn_id="l1",
+                resolved_messages=[sys_msg, {"role": "user", "content": "turn 1"}],
+                settings=plugin.settings,
+            )
+            plugin.ledger.commit(p1, assistant_text="<msg><text>reply 1</text></msg>")
+            assert plugin.ledger.summary()["active_sessions"] == 1
+
+            # 1. No-op session_memory_written (old == new) must NOT invalidate warm cache
+            same_mem = [[{"role": "user", "content": "turn 1"}, {"role": "assistant", "content": "reply 1"}]]
+            for fn in list(bus.subs.get("session_memory_written", [])):
+                await fn(
+                    SimpleNamespace(
+                        event_type="session_memory_written",
+                        payload={"session": sid, "old_memory": same_mem, "new_memory": copy.deepcopy(same_mem)},
+                    )
+                )
+            assert plugin.ledger.summary()["active_sessions"] == 1
+
+            # 2. Real session_memory_written (WebUI edit/clear, KSM hard_reset, ADS, /reboot) invalidates immediately
+            new_mem = [[{"role": "user", "content": "[前情摘要|系统注入] compacted"}]]
+            for fn in list(bus.subs.get("session_memory_written", [])):
+                await fn(
+                    SimpleNamespace(
+                        event_type="session_memory_written",
+                        payload={"session": sid, "old_memory": same_mem, "new_memory": new_mem},
+                    )
+                )
+            assert plugin.ledger.summary()["active_sessions"] == 0
+
+            # Next turn cold-starts with truthful reason "session_memory_written"
+            p2 = plugin.ledger.prepare(
+                key=key,
+                sid=sid,
+                turn_id="l2",
+                resolved_messages=[
+                    sys_msg,
+                    {"role": "user", "content": "[前情摘要|系统注入] compacted"},
+                    {"role": "user", "content": "turn 2"},
+                ],
+                settings=plugin.settings,
+            )
+            assert p2.mode == "cold_start"
+            assert p2.reset_reason == "session_memory_written"
+
+            # 3. Race guard: async summary / WebUI write arrives WHILE cold_start p2 is in-flight!
+            for fn in list(bus.subs.get("session_memory_written", [])):
+                await fn(
+                    SimpleNamespace(
+                        event_type="session_memory_written",
+                        payload={"session": sid, "old_memory": new_mem, "new_memory": []},
+                    )
+                )
+            # p2 finishes later and calls commit() -> MUST be ignored (no stale resurrection!)
+            plugin.ledger.commit(p2, assistant_text="<msg><text>stale reply 2</text></msg>")
+            assert plugin.ledger.summary()["active_sessions"] == 0
+
+            # 4. Same-turn queued EventBus dispatch (mirrors SessionManager._publish_session_event):
+            # Re-seed warm ledger, queue session_memory_written via create_task, then call tag_im_request!
+            p3 = plugin.ledger.prepare(
+                key=key,
+                sid=sid,
+                turn_id="l3",
+                resolved_messages=[sys_msg, {"role": "user", "content": "turn 3"}],
+                settings=plugin.settings,
+            )
+            plugin.ledger.commit(p3, assistant_text="<msg><text>reply 3</text></msg>")
+            assert plugin.ledger.summary()["active_sessions"] == 1
+
+            asyncio.create_task(
+                bus.publish(
+                    SimpleNamespace(
+                        event_type="session_memory_written",
+                        payload={"session": sid, "old_memory": [["t3"]], "new_memory": [["summary"]]},
+                    )
+                )
+            )
+            req = LLMRequest(messages=[OpenAIMessage(role="user", content="turn 4")])
+            await plugin.tag_im_request(SimpleNamespace(sid=sid), req)
+            # tag_im_request drained the 3-hop EventBus queue BEFORE prepare() runs on the same turn!
+            assert plugin.ledger.summary()["active_sessions"] == 0
+
+            # 5. session_deleted invalidates and records reason "session_deleted"
+            p4 = plugin.ledger.prepare(
+                key=key,
+                sid=sid,
+                turn_id="l4",
+                resolved_messages=[sys_msg, {"role": "user", "content": "turn 4"}],
+                settings=plugin.settings,
+            )
+            assert p4.mode == "cold_start"
+            assert p4.reset_reason == "session_memory_written"
+            plugin.ledger.commit(p4, assistant_text="<msg><text>reply 4</text></msg>")
+
+            for fn in list(bus.subs.get("session_deleted", [])):
+                await fn(SimpleNamespace(event_type="session_deleted", payload={"session": sid}))
+            assert plugin.ledger.summary()["active_sessions"] == 0
+            p5 = plugin.ledger.prepare(
+                key=key,
+                sid=sid,
+                turn_id="l5",
+                resolved_messages=[sys_msg, {"role": "user", "content": "turn 5"}],
+                settings=plugin.settings,
+            )
+            assert p5.mode == "cold_start"
+            assert p5.reset_reason == "session_deleted"
+
+            # 6. clear_all() during in-flight cold_start also blocks stale commit
+            plugin.ledger.clear_all()
+            plugin.ledger.commit(p5, assistant_text="<msg><text>stale reply 5</text></msg>")
+            assert plugin.ledger.summary()["active_sessions"] == 0
+        finally:
+            bus.stop()
+            await plugin.terminate()
+            plugin_main_mod._RELOAD_HANDOFF = None
+
+    asyncio.run(_run())
 
 
 def test_real_plugin_manager_metadata_load():

@@ -15,7 +15,9 @@
     initial: "首次建账",
     system_changed: "System Prompt 变化",
     session_cleared: "会话清空",
-    ksm_summary_reset: "KSM 摘要重置",
+    session_deleted: "会话已删除",
+    session_memory_written: "会话历史重写",
+    manual_reset: "手动重置",
     idle_expired: "空闲超时",
     max_turns: "达最大轮数",
     max_chars: "达字符上限",
@@ -395,7 +397,7 @@
       if (s.dirty) {
         tdStatus.appendChild(el("span", "pill pill-danger", "待重建"));
       } else {
-        tdStatus.appendChild(el("span", "pill pill-ok", s.has_ksm_summary ? "保活 · KSM" : "保活中"));
+        tdStatus.appendChild(el("span", "pill pill-ok", "保活中"));
       }
       tr.appendChild(tdStatus);
 
