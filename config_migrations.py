@@ -25,12 +25,11 @@ MIGRATION_KEY_V122 = "unlimited_ksm_delta_v122"
 
 # Fields uniformly migrated in v1.2.0 to disable artificial cache resets and
 # maximize cloud prompt cache retention + Magpie live ACP process reuse.
-V120_LEDGER_DEFAULTS: dict[str, int | bool] = {
+V120_LEDGER_DEFAULTS: dict[str, int] = {
     "idle_reset_seconds": 0,
     "max_cached_turns": 0,
     "max_ledger_chars": 0,
     "max_media_mb": 0,
-    "reset_on_ksm_summary": False,
 }
 
 # Prior to v1.2.2, ksm_delta_max_items defaulted to 12. Only migrate installations

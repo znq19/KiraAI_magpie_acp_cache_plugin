@@ -250,18 +250,6 @@
           }
         }
       },
-      "reset_on_ksm_summary": {
-        "type": "switch",
-        "name": "Reset ACP ledger on KSM [前情摘要] compaction",
-        "default": false,
-        "hint": "Off by default: keeps warm ACP cache intact when KSM runs periodic background summarization (the warm ledger already holds the full verbatim history). Turn on only if you want KSM summaries to force-reset the ACP session.",
-        "locales": {
-          "zh": {
-            "name": "跟随 KSM 前情摘要强制重置账本",
-            "hint": "默认关闭：KSM 后台自动压缩生成 [前情摘要] 时不打断当前 ACP 缓存（活账本里本来就有完整原话，直接保活更省更快）。仅在你希望每次 KSM 压缩都强制冷启重开时打开。"
-          }
-        }
-      },
       "sync_reply_message_ids": {
         "type": "switch",
         "name": "Sync previous bot message_id as delta",

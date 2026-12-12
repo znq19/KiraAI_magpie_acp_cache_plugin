@@ -33,9 +33,6 @@ from typing import Any
 
 from .matcher import PluginSettings
 
-# Matches KSM / ADS / reboot summary header injected after hard reset.
-KSM_SUMMARY_MARKER = "[前情摘要|系统注入]"
-
 _SYSTEM_REMINDER_RE = re.compile(
     r"<system[_-]reminder(?:\s[^>]*)?>[\s\S]*?</system[_-]reminder\s*>",
     re.IGNORECASE,
@@ -49,7 +46,7 @@ _MSG_ID_EXTRACT_RE = re.compile(
     re.IGNORECASE,
 )
 _SOURCE_PREFIX_RE = re.compile(
-    r"^(?:\[(?:source|source_sid|session|msg_type)[^\]]*\]\s*)+",
+    r"^(?:\[(?:source|source_sid|session|msg_type|gm|dm|group_name|user_nickname|chat_type|title)\s*:[^\]]*\]\s*)+",
     re.IGNORECASE,
 )
 _CONTEXT_SYNC_BLOCK_RE = re.compile(
@@ -202,18 +199,6 @@ def extract_reply_message_ids(msg: dict[str, Any]) -> list[str]:
     return out
 
 
-def extract_ksm_summary_fp(messages: list[dict[str, Any]]) -> str:
-    """Return fingerprint of any KSM/ADS summary message present in history."""
-    summaries: list[str] = []
-    for msg in messages:
-        text = _extract_plain_text(msg.get("content")).lstrip()
-        if text.startswith(KSM_SUMMARY_MARKER):
-            summaries.append(text)
-    if not summaries:
-        return ""
-    return _sha256("\n---\n".join(summaries))[:24]
-
-
 def split_system_and_conv(
     messages: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -266,8 +251,8 @@ def append_text_to_user_message(msg: dict[str, Any], extra_text: str) -> dict[st
     return cloned
 
 
-def format_delta_line(msg: dict[str, Any], max_chars: int = 500) -> str:
-    """Format an unseen cross-session / peek / proactive message compactly."""
+def format_delta_line(msg: dict[str, Any], max_chars: int = 0) -> str:
+    """Format an unseen cross-session / peek / proactive message without silent loss."""
     role = str(msg.get("role") or "user")
     text = _extract_plain_text(msg.get("content")).strip()
     text = _SYSTEM_REMINDER_RE.sub("", text).strip()
@@ -277,7 +262,7 @@ def format_delta_line(msg: dict[str, Any], max_chars: int = 500) -> str:
             text = f"[{len(media)} image(s)]"
         else:
             return ""
-    if len(text) > max_chars:
+    if max_chars > 0 and len(text) > max_chars:
         text = text[:max_chars] + "...(truncated)"
     label = "assistant" if role == "assistant" else "user"
     return f"- ({label}) {text}"
@@ -326,7 +311,6 @@ class LedgerEntry:
     messages: list[dict[str, Any]] = field(default_factory=list)
     seen_fps: set[str] = field(default_factory=set)
     seen_order: deque[str] = field(default_factory=lambda: deque(maxlen=4000))
-    last_summary_fp: str = ""
     turn_count: int = 0
     total_chars: int = 0
     media_bytes: int = 0
@@ -370,8 +354,9 @@ class TurnPlan:
     mode: str  # "cold_start" | "warm_hit" | "continuation"
     reset_reason: str
     system_hash: str
-    summary_fp: str
     wire_messages: list[dict[str, Any]]
+    global_generation: int = 0
+    sid_generation: int = 0
     seed_conv: list[dict[str, Any]] | None = None
     appended_conv: list[dict[str, Any]] = field(default_factory=list)
     raw_conv_len: int = 0
@@ -391,6 +376,9 @@ class ACPSessionLedger:
     def __init__(self) -> None:
         self._entries: dict[tuple[str, str, str], LedgerEntry] = {}
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=30)
+        self._global_generation: int = 0
+        self._sid_generation: dict[str, int] = {}
+        self._pending_invalidation_reason: dict[str, str] = {}
         self.stats: dict[str, Any] = {
             "total_requests": 0,
             "warm_hits": 0,
@@ -438,18 +426,30 @@ class ACPSessionLedger:
             victims.sort()
             self._entries.pop(victims[0][1], None)
 
-    def invalidate_session(self, sid: str) -> int:
-        """Remove all ledger entries for a given session ID."""
+    def invalidate_session(self, sid: str, reason: str = "") -> int:
+        """Remove all ledger entries for a given session ID.
+
+        Always bumps the per-session generation counter even when no entry is
+        committed yet, preventing an in-flight cold-start turn from writing
+        stale pre-reset history back into the ledger upon completion.
+        """
         if not sid:
             return 0
+        self._sid_generation[sid] = self._sid_generation.get(sid, 0) + 1
         to_delete = [k for k, v in self._entries.items() if v.sid == sid]
         for k in to_delete:
             self._entries.pop(k, None)
+        if to_delete and reason:
+            if len(self._pending_invalidation_reason) >= MAX_ACTIVE_LEDGERS * 2:
+                self._pending_invalidation_reason.clear()
+            self._pending_invalidation_reason[sid] = reason
         return len(to_delete)
 
     def clear_all(self) -> int:
         count = len(self._entries)
+        self._global_generation += 1
         self._entries.clear()
+        self._pending_invalidation_reason.clear()
         return count
 
     def record_usage(self, input_tokens: int | None, cached_tokens: int | None) -> None:
@@ -515,7 +515,6 @@ class ACPSessionLedger:
                     "total_chars": entry.total_chars,
                     "media_kb": round(entry.media_bytes / 1024.0, 1),
                     "idle_seconds": max(0, int(ts - entry.last_used_at)),
-                    "has_ksm_summary": bool(entry.last_summary_fp),
                     "dirty": entry.dirty,
                 }
             )
@@ -541,7 +540,8 @@ class ACPSessionLedger:
 
         system_msgs, conv_msgs = split_system_and_conv(resolved_messages)
         sys_hash = system_fingerprint(system_msgs)
-        summary_fp = extract_ksm_summary_fp(conv_msgs[:-1] if conv_msgs else [])
+        global_gen = self._global_generation
+        sid_gen = self._sid_generation.get(sid, 0)
 
         entry = self._entries.get(key)
 
@@ -566,11 +566,27 @@ class ACPSessionLedger:
                 else:
                     # Unexpected shape (e.g. tool execution aborted with 0 results); fall back cleanly.
                     return self._make_cold_plan(
-                        key, sid, turn_id, system_msgs, conv_msgs, sys_hash, summary_fp, "step_shape_mismatch"
+                        key,
+                        sid,
+                        turn_id,
+                        system_msgs,
+                        conv_msgs,
+                        sys_hash,
+                        "step_shape_mismatch",
+                        global_gen,
+                        sid_gen,
                     )
             elif not tail:
                 return self._make_cold_plan(
-                    key, sid, turn_id, system_msgs, conv_msgs, sys_hash, summary_fp, "step_shape_mismatch"
+                    key,
+                    sid,
+                    turn_id,
+                    system_msgs,
+                    conv_msgs,
+                    sys_hash,
+                    "step_shape_mismatch",
+                    global_gen,
+                    sid_gen,
                 )
 
             wire_conv = [_shallow_clone_msg(m) for m in entry.messages] + tail
@@ -582,21 +598,25 @@ class ACPSessionLedger:
                 mode="continuation",
                 reset_reason="",
                 system_hash=sys_hash,
-                summary_fp=summary_fp,
                 wire_messages=[_shallow_clone_msg(m) for m in system_msgs] + wire_conv,
+                global_generation=global_gen,
+                sid_generation=sid_gen,
                 appended_conv=tail,
                 raw_conv_len=len(conv_msgs),
                 extra_seen_fps=[message_fingerprint(m) for m in tail],
             )
 
         # Case 2: New turn (Step 1). Check whether existing ledger can be reused.
+        pending_reason = self._pending_invalidation_reason.pop(sid, "") if entry is None else ""
+        if entry is not None:
+            self._pending_invalidation_reason.pop(sid, None)
         reset_reason = self._check_reset_reason(
             entry=entry,
             sys_hash=sys_hash,
-            summary_fp=summary_fp,
             conv_msgs=conv_msgs,
             settings=settings,
             now=ts,
+            pending_invalidation_reason=pending_reason,
         )
         if reset_reason:
             warn_sys = False
@@ -606,7 +626,15 @@ class ACPSessionLedger:
                     entry.warned_sys_change = True
                     warn_sys = True
             plan = self._make_cold_plan(
-                key, sid, turn_id, system_msgs, conv_msgs, sys_hash, summary_fp, reset_reason
+                key,
+                sid,
+                turn_id,
+                system_msgs,
+                conv_msgs,
+                sys_hash,
+                reset_reason,
+                global_gen,
+                sid_gen,
             )
             plan.warn_dynamic_system = warn_sys
             return plan
@@ -644,20 +672,6 @@ class ACPSessionLedger:
                     continue
                 # Avoid duplicating the exact current user message if already echoed.
                 if fp == current_user_fp:
-                    continue
-                # When reset_on_ksm_summary is off (default), our warm ledger already
-                # retains the verbatim pre-summary history, so skip re-injecting KSM's
-                # compressed [前情摘要|系统注入] summary as a redundant delta.
-                if (
-                    not settings.reset_on_ksm_summary
-                    and role == "user"
-                    and _SOURCE_PREFIX_RE.sub(
-                        "", _extract_plain_text(msg.get("content")).lstrip()
-                    )
-                    .lstrip()
-                    .startswith(KSM_SUMMARY_MARKER)
-                ):
-                    extra_seen_fps.append(fp)
                     continue
                 line = format_delta_line(msg)
                 if line:
@@ -704,8 +718,9 @@ class ACPSessionLedger:
             mode="warm_hit",
             reset_reason="",
             system_hash=sys_hash,
-            summary_fp=summary_fp,
             wire_messages=[_shallow_clone_msg(m) for m in system_msgs] + wire_conv,
+            global_generation=global_gen,
+            sid_generation=sid_gen,
             appended_conv=[outbound_user_msg],
             raw_conv_len=len(conv_msgs),
             delta_count=len(delta_lines),
@@ -718,13 +733,13 @@ class ACPSessionLedger:
         *,
         entry: LedgerEntry | None,
         sys_hash: str,
-        summary_fp: str,
         conv_msgs: list[dict[str, Any]],
         settings: PluginSettings,
         now: float,
+        pending_invalidation_reason: str = "",
     ) -> str:
         if entry is None:
-            return "initial"
+            return pending_invalidation_reason or "initial"
         if not conv_msgs or conv_msgs[-1].get("role") != "user":
             return "non_user_tail"
         if entry.dirty:
@@ -733,14 +748,8 @@ class ACPSessionLedger:
             return "incomplete_tool_turn"
         if entry.system_hash != sys_hash:
             return "system_changed"
-        if len(conv_msgs) <= 1 and entry.turn_count > 0:
+        if entry.turn_count > 0 and len(conv_msgs) <= 1:
             return "session_cleared"
-        if (
-            settings.reset_on_ksm_summary
-            and summary_fp
-            and summary_fp != entry.last_summary_fp
-        ):
-            return "ksm_summary_reset"
         if (
             settings.idle_reset_seconds > 0
             and (now - entry.last_used_at) > settings.idle_reset_seconds
@@ -762,8 +771,9 @@ class ACPSessionLedger:
         system_msgs: list[dict[str, Any]],
         conv_msgs: list[dict[str, Any]],
         sys_hash: str,
-        summary_fp: str,
         reason: str,
+        global_generation: int,
+        sid_generation: int,
     ) -> TurnPlan:
         self.stats["cold_starts"] += 1
         self._bump_reset(reason)
@@ -776,8 +786,9 @@ class ACPSessionLedger:
             mode="cold_start",
             reset_reason=reason,
             system_hash=sys_hash,
-            summary_fp=summary_fp,
             wire_messages=[_shallow_clone_msg(m) for m in system_msgs] + seed,
+            global_generation=global_generation,
+            sid_generation=sid_generation,
             seed_conv=seed,
             raw_conv_len=len(conv_msgs),
             extra_seen_fps=raw_fps,
@@ -792,6 +803,11 @@ class ACPSessionLedger:
         now: float | None = None,
     ) -> None:
         """Commit a completed LLM step into the ledger after upstream succeeds."""
+        if (
+            plan.global_generation != self._global_generation
+            or plan.sid_generation != self._sid_generation.get(plan.sid, 0)
+        ):
+            return
         ts = time.monotonic() if now is None else now
         has_tools = bool(tool_calls)
         if not has_tools and not (assistant_text or "").strip():
@@ -806,7 +822,6 @@ class ACPSessionLedger:
                 key=plan.key,
                 sid=plan.sid,
                 system_hash=plan.system_hash,
-                last_summary_fp=plan.summary_fp,
                 turn_count=1,
                 created_at=ts,
                 last_used_at=ts,
@@ -833,8 +848,6 @@ class ACPSessionLedger:
                 entry.append_wire_message(msg)
             if plan.mode == "warm_hit":
                 entry.turn_count += 1
-            if plan.summary_fp:
-                entry.last_summary_fp = plan.summary_fp
 
         for fp in plan.extra_seen_fps:
             entry.remember_fp(fp)

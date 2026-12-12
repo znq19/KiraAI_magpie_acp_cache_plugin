@@ -43,7 +43,7 @@ from .patches import CircuitBreaker, PatchRegistry, install_patch
 from .stream_usage import stream_anthropic_with_merged_usage
 
 PLUGIN_ID = "kira_magpie_acp_cache"
-PLUGIN_VERSION = "1.2.2"
+PLUGIN_VERSION = "1.2.3"
 _CTX_ATTR = "_kira_magpie_acp_ctx"
 _ACTIVE_OWNER_ATTR = "__kira_magpie_acp_active__"
 _RELOAD_HANDOFF_TTL = 15.0
@@ -56,6 +56,57 @@ def _current_task_id() -> int:
         return id(task) if task is not None else 0
     except RuntimeError:
         return 0
+
+
+def _persisted_user_fingerprint(
+    request: LLMRequest, raw_user_msg: dict[str, Any] | None
+) -> str:
+    """Compute the fingerprint of the persisted (persist=True) user message.
+
+    Plugins such as alife_memory_z, kira-ai-plugin-qq-enhance2, sustained-chat,
+    kira-ai-plugin-payload-defense, and kira_rhythm_Date inject per-turn context
+    into request.user_prompt with persist=False. KiraAI strips those blocks when
+    saving the turn to session history, so recording this fingerprint prevents
+    the saved user message from being misclassified as an unseen cross-session
+    delta on the next turn.
+    """
+    if raw_user_msg is None or raw_user_msg.get("role") != "user":
+        return ""
+    user_prompts = getattr(request, "user_prompt", None)
+    if not isinstance(user_prompts, list) or not user_prompts:
+        return ""
+    if not any(not getattr(p, "persist", True) for p in user_prompts):
+        return ""
+
+    parts: list[str] = []
+    for p in user_prompts:
+        if not getattr(p, "persist", True):
+            continue
+        to_str = getattr(p, "to_string", None)
+        if callable(to_str):
+            parts.append(str(to_str()))
+        elif isinstance(p, str):
+            parts.append(p)
+    persisted_text = "".join(parts)
+
+    raw_content = raw_user_msg.get("content")
+    if isinstance(raw_content, list):
+        media_parts = [
+            item
+            for item in raw_content
+            if isinstance(item, dict) and item.get("type") not in ("text", "input_text")
+        ]
+        if not persisted_text and not media_parts:
+            return ""
+        content: list[Any] = []
+        if persisted_text:
+            content.append({"type": "text", "text": persisted_text})
+        content.extend(media_parts)
+        return message_fingerprint({"role": "user", "content": content})
+
+    if not persisted_text:
+        return ""
+    return message_fingerprint({"role": "user", "content": persisted_text})
 
 
 def _resolve_active_owner(client_self: Any) -> Any | None:
@@ -86,6 +137,7 @@ class MagpieACPCachePlugin(BasePlugin):
         self.patches = PatchRegistry()
         self._terminated = False
         self._session_deleted_handler = None
+        self._session_memory_written_handler = None
         self._migration_task: asyncio.Task[Any] | None = None
         self._patched_classes: list[type] = []
         self._in_flight_calls: set[tuple[int, int]] = set()
@@ -156,7 +208,7 @@ class MagpieACPCachePlugin(BasePlugin):
 
         logger.info(
             "[magpie-acp-cache] initialized (enabled=%s, auto_detect=%s, effort=%s, "
-            "ledger=%s, restored=%d, max_turns=%d, idle_reset=%ds, ksm_delta=%s, ksm_reset=%s)",
+            "ledger=%s, restored=%d, max_turns=%d, idle_reset=%ds, ksm_delta=%s)",
             self.settings.enabled,
             self.settings.auto_detect,
             self.settings.thinking_effort,
@@ -165,7 +217,6 @@ class MagpieACPCachePlugin(BasePlugin):
             self.settings.max_cached_turns,
             self.settings.idle_reset_seconds,
             self.settings.ksm_delta_sync,
-            self.settings.reset_on_ksm_summary,
         )
 
     async def terminate(self) -> None:
@@ -215,13 +266,39 @@ class MagpieACPCachePlugin(BasePlugin):
             payload = getattr(event, "payload", None)
             sid = payload.get("session") if isinstance(payload, dict) else None
             if sid:
-                removed = self.ledger.invalidate_session(str(sid))
+                removed = self.ledger.invalidate_session(
+                    str(sid), reason="session_deleted"
+                )
                 if removed and self.settings.debug_log:
                     logger.info(
                         "[magpie-acp-cache] invalidated %d ledger(s) on session_deleted (%s)",
                         removed,
                         sid,
                     )
+
+        async def _on_session_memory_written(event: Any) -> None:
+            payload = getattr(event, "payload", None)
+            if not isinstance(payload, dict):
+                return
+            sid = payload.get("session")
+            if not sid:
+                return
+            # Skip no-op writes (e.g. WebUI saving unchanged history) to preserve cache.
+            if (
+                "old_memory" in payload
+                and "new_memory" in payload
+                and payload["old_memory"] == payload["new_memory"]
+            ):
+                return
+            removed = self.ledger.invalidate_session(
+                str(sid), reason="session_memory_written"
+            )
+            if removed and self.settings.debug_log:
+                logger.info(
+                    "[magpie-acp-cache] invalidated %d ledger(s) on session_memory_written (%s)",
+                    removed,
+                    sid,
+                )
 
         self._session_deleted_handler = _on_session_deleted
         try:
@@ -230,16 +307,34 @@ class MagpieACPCachePlugin(BasePlugin):
             logger.debug("[magpie-acp-cache] failed to subscribe session_deleted: %s", exc)
             self._session_deleted_handler = None
 
+        self._session_memory_written_handler = _on_session_memory_written
+        try:
+            bus.subscribe("session_memory_written", _on_session_memory_written)
+        except Exception as exc:
+            logger.debug(
+                "[magpie-acp-cache] failed to subscribe session_memory_written: %s",
+                exc,
+            )
+            self._session_memory_written_handler = None
+
     def _unsubscribe_session_events(self) -> None:
         bus = getattr(self.ctx, "event_bus", None)
-        handler = self._session_deleted_handler
+        deleted_handler = self._session_deleted_handler
+        written_handler = self._session_memory_written_handler
         self._session_deleted_handler = None
-        if bus is None or handler is None:
+        self._session_memory_written_handler = None
+        if bus is None:
             return
-        try:
-            bus.unsubscribe("session_deleted", handler)
-        except Exception:
-            pass
+        for event_name, handler in (
+            ("session_deleted", deleted_handler),
+            ("session_memory_written", written_handler),
+        ):
+            if handler is None:
+                continue
+            try:
+                bus.unsubscribe(event_name, handler)
+            except Exception:
+                pass
 
     # ── Read-only IM request tagger ──────────────────────────────────
 
@@ -270,6 +365,15 @@ class MagpieACPCachePlugin(BasePlugin):
             )
         except Exception:
             pass
+        # Let any same-turn EventBus session_memory_written / session_deleted
+        # queued by higher-priority @on.llm_request hooks (e.g. KSM hard_reset
+        # or ADS) finish dispatching before prepare() inspects the ledger.
+        if (
+            self._session_memory_written_handler is not None
+            or self._session_deleted_handler is not None
+        ):
+            for _ in range(3):
+                await asyncio.sleep(0)
 
     # ── Patch installation ───────────────────────────────────────────
 
@@ -425,6 +529,14 @@ class MagpieACPCachePlugin(BasePlugin):
             resolved_messages=raw_dicts,
             settings=self.settings,
         )
+
+        # Record the persist=True user-message fingerprint (stripping persist=False
+        # blocks injected by alife_memory_z, qq-enhance2, sustained-chat, etc.) so
+        # the saved turn is recognized on the next turn without false delta replays.
+        if plan.mode in ("cold_start", "warm_hit") and raw_dicts:
+            persisted_fp = _persisted_user_fingerprint(request, raw_dicts[-1])
+            if persisted_fp and persisted_fp not in plan.extra_seen_fps:
+                plan.extra_seen_fps.append(persisted_fp)
 
         if plan.warn_dynamic_system:
             logger.warning(
@@ -1021,7 +1133,6 @@ class MagpieACPCachePlugin(BasePlugin):
             "max_media_mb": s.max_media_mb,
             "ksm_delta_sync": s.ksm_delta_sync,
             "ksm_delta_max_items": s.ksm_delta_max_items,
-            "reset_on_ksm_summary": s.reset_on_ksm_summary,
             "sync_reply_message_ids": s.sync_reply_message_ids,
             "fix_anthropic_stream_usage": s.fix_anthropic_stream_usage,
             "debug_log": s.debug_log,
@@ -1149,7 +1260,7 @@ class MagpieACPCachePlugin(BasePlugin):
         sid = str(data.get("sid") or "").strip()
         if not sid:
             return {"ok": False, "error": "missing sid or all"}
-        cleared = self.ledger.invalidate_session(sid)
+        cleared = self.ledger.invalidate_session(sid, reason="manual_reset")
         return {"ok": True, "cleared": cleared, "scope": sid}
 
     @register.api(method="POST", path="/breaker/reset", auth=True)
@@ -1213,7 +1324,6 @@ class MagpieACPCachePlugin(BasePlugin):
                 "max_media_mb": self.settings.max_media_mb,
                 "ksm_delta_sync": self.settings.ksm_delta_sync,
                 "ksm_delta_max_items": self.settings.ksm_delta_max_items,
-                "reset_on_ksm_summary": self.settings.reset_on_ksm_summary,
                 "sync_reply_message_ids": self.settings.sync_reply_message_ids,
             }
         )
@@ -1284,9 +1394,6 @@ class MagpieACPCachePlugin(BasePlugin):
                 changed_sections.add("section_ledger")
         if "ksm_delta_sync" in data:
             sec_ledger["ksm_delta_sync"] = bool(data["ksm_delta_sync"])
-            changed_sections.add("section_ledger")
-        if "reset_on_ksm_summary" in data:
-            sec_ledger["reset_on_ksm_summary"] = bool(data["reset_on_ksm_summary"])
             changed_sections.add("section_ledger")
         if "sync_reply_message_ids" in data:
             sec_ledger["sync_reply_message_ids"] = bool(data["sync_reply_message_ids"])

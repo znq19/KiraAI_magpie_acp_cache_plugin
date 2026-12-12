@@ -96,7 +96,7 @@
     const matched = (d.matched_models || []).filter(function (m) { return m.matched; });
     return [
       "=== KiraAI Magpie ACP Cache Diagnostics ===",
-      "Version: v" + (d.version || "1.2.2"),
+      "Version: v" + (d.version || "1.2.3"),
       "Enabled: " + Boolean(cfg.enabled) + " | Ledger: " + Boolean(cfg.enable_ledger) + " | Effort: " + (cfg.thinking_effort || "default"),
       "Avg Cache Hit: " + (s.avg_cache_hit_rate != null ? s.avg_cache_hit_rate + "%" : "N/A") +
         " | Session Reuse: " + (s.session_reuse_rate || 0) + "%",
