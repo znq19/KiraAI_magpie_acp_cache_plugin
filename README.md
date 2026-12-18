@@ -1,7 +1,7 @@
 # Magpie 反重力缓存加速（`kira_magpie_acp_cache`）
 
 > 专为 **KiraAI** 搭配 **Magpie 本地 Antigravity CLI 插件（`agy-cli` / ACP）** 打造的一键提速与 Prompt Cache 保活插件。  
-> **作者**：`znq19` ｜ **适用框架**：KiraAI `>= 3.2.0`（已按最新 `v3.5.0` 规范开发与审计）
+> **作者**：`znq19` ｜ **适用框架**：KiraAI `>= 3.2.0`（已按最新 `v3.5.2` 规范开发与审计）
 
 ---
 
@@ -113,7 +113,7 @@
 | 插件 / 机制 | 兼容状态 | 说明 |
 |---|---|---|
 | **`kira_session_merger`（KSM）** | ✅ 完整兼容 | 支持跨群/私聊合并、偷看池 `[msg_type: peek]` 增量同步、`hard` 模式压缩重开 / `/resum` 自动同步释放 Token、原生媒体引用 |
-| **`kira_accelerator`（提速器）** | ✅ 完整兼容 | 与 `LLMClientProxy`、强制流式、抢先发送、HTTP 连接池复用的补丁点完全不冲突，任意加载顺序均可协同工作 |
+| **`kira_accelerator`（提速器）** | ✅ 完整兼容 | 与 `LLMClientProxy`、强制流式、抢先发送完全兼容；不再读写其私有代理缓存，任意加载顺序均可协同工作 |
 | **`kira_plugin_kiraos` / `alife_memory_z`（记忆插件）** | ✅ 完整兼容 | 完整透传静态规则与每轮被动召回记忆（`persist=False`），自动记录持久化指纹避免次轮误判重复同步 |
 | **`reboot_plugin` / 独立 ADS / WebUI 会话编辑** | ✅ 完整兼容 | 统一通过 KiraAI 原生 `session_memory_written` / `session_deleted` 事件感知所有真实会话重写、删除与清空，自动同步账本并释放 Token |
 | **`midflight_message_plugin`** | ✅ 完整兼容 | 连续步数中途消息流入（`steer` / `tool_result`）均保持同一活会话命中 |
@@ -152,6 +152,20 @@ python data/plugins/kira_magpie_acp_cache/tests/test_acp_cache.py
 
 <details>
 <summary><b>更新日志 / Changelog（点击展开）</b></summary>
+
+### v1.3.0（KiraAI v3.5.2）
+- **覆盖插件启用前已缓存的模型客户端**（issue #9）：新增 `ProviderManager.get_model_client`
+  入口补丁，对“客户端先创建、插件后启用”的缓存实例安装外层包装；包装仍调用原框架
+  guard（生命周期检查 + 媒体边界解析不绕过），并通过 active owner 动态分派热重载后的新实例。
+- **移除 `_evict_stale_proxy_caches`**：不再读写 `kira_accelerator._proxy_cache` 等跨插件私有状态，
+  也不再清空框架客户端缓存或关闭其他组件持有的客户端。
+- **适配 v3.5.2 媒体边界**：不再在热路径调用 `resolve_media_references()`（旧框架保留兼容回退），
+  由框架在 `ProviderManager` 边界统一解析后把准备好的消息交给客户端。
+- **修复 Anthropic 请求体构造**：v3.5.2 的 `_build_request_body()` 删除了 `resolved_messages`
+  参数（旧调用会把该参数塞进请求体并忽略 wire messages）。现在统一走原方法/原 guard 执行，
+  保留流式优先、usage 提取与账本语义；3.5.2 由核心合并 Anthropic 流式用量。
+- 兼容叠加包装（第三方 / accelerator `__slots__` 代理）、重复启停与卸载安全透传；
+  新增 `tests/test_v352_cached_client.py`（22 项），3.4.2 / 3.5.1 / 3.5.2 全量测试通过。
 
 ### v1.2.4
 - **兼容 KiraAI 3.5.0 的流式用量新形态**：`LLMStreamChunk.usage` 从 dict 变为

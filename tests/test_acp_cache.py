@@ -156,6 +156,12 @@ def _fake_client(
     return SimpleNamespace(model=model)
 
 
+async def _init_client(client):
+    """v3.5.2: directly constructed clients must be initialized before use."""
+    if hasattr(client, "initialize"):
+        await client.initialize()
+
+
 def test_matcher_auto_detection_and_exclusions():
     settings = PluginSettings()
     assert is_target_client(_fake_client("agy-cli/gemini-4-hydrogen", "任意名称"), settings)
@@ -528,6 +534,12 @@ class _FakeAnthropicStream:
     def __init__(self, events: list[dict]):
         self._events = [_FakeSDKEvent(e) for e in events]
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
     def __aiter__(self):
         self._it = iter(self._events)
         return self
@@ -638,6 +650,7 @@ def test_plugin_end_to_end_anthropic_and_accelerator_proxy_composition():
 
             # Turn 1
             client._build_client = lambda: _FakeAsyncAnthropic(captured, "<msg><text>hi 1</text></msg>", 0)
+            await _init_client(client)
             req1 = LLMRequest(
                 messages=[
                     OpenAIMessage(role="system", content="System Persona"),
@@ -655,6 +668,7 @@ def test_plugin_end_to_end_anthropic_and_accelerator_proxy_composition():
 
             # Turn 2 -> hits warm ledger + real 43591 cached_tokens!
             client._build_client = lambda: _FakeAsyncAnthropic(captured, "<msg><text>hi 2</text></msg>", 43591)
+            await _init_client(client)
             req2 = LLMRequest(
                 messages=[
                     OpenAIMessage(role="system", content="System Persona"),
@@ -861,6 +875,7 @@ def test_standalone_non_stream_and_zero_cache_loss_hot_reload():
         try:
             # Turn 1: non-streaming chat() with default effort (no effort header injected)
             client._build_client = lambda: _FakeAsyncAnthropicNonStream(captured, "<msg><text>hello!</text></msg>", 0)
+            await _init_client(client)
             req1 = LLMRequest(
                 messages=[
                     OpenAIMessage(role="system", content="Standalone Persona"),
@@ -881,6 +896,7 @@ def test_standalone_non_stream_and_zero_cache_loss_hot_reload():
             try:
                 assert p2.ledger.summary()["active_sessions"] == 1
                 client._build_client = lambda: _FakeAsyncAnthropicNonStream(captured, "<msg><text>fast!</text></msg>", 35000)
+                await _init_client(client)
                 req2 = LLMRequest(
                     messages=[
                         OpenAIMessage(role="system", content="Standalone Persona"),
@@ -956,7 +972,11 @@ def test_warm_hit_skips_disk_io_for_historical_images():
             await plugin.tag_im_request(ev, req1)
             plan1, wire1 = await plugin._prepare_wire_messages(client, req1)
             assert plan1 is not None and plan1.mode == "cold_start"
-            assert resolve_calls == [2]
+            resolves_media = getattr(plugin_main_mod, "_FRAMEWORK_RESOLVES_MEDIA", False)
+            if resolves_media:
+                assert resolve_calls == [], resolve_calls
+            else:
+                assert resolve_calls == [2]
             plugin.ledger.commit(plan1, assistant_text="<msg><text>nice pic</text></msg>")
 
             # Turn 2 (warm hit): incoming history still carries kira_image_ref,
@@ -979,8 +999,14 @@ def test_warm_hit_skips_disk_io_for_historical_images():
             plan2, wire2 = await plugin._prepare_wire_messages(client, req2)
             assert plan2 is not None and plan2.mode == "warm_hit"
             assert plan2.delta_count == 0  # Pre-resolve kira_image_ref matched seen_fps!
-            assert resolve_calls == [2, 1]  # ZERO historical image disk I/O!
-            assert wire2[1]["content"][1]["type"] == "image_url"
+            if resolves_media:
+                assert resolve_calls == [], resolve_calls
+                # Boundary-prepared messages arrive already resolved; here the raw
+                # reference is passed through untouched for the framework to resolve.
+                assert wire2[1]["content"][1]["type"] == "kira_image_ref"
+            else:
+                assert resolve_calls == [2, 1]  # ZERO historical image disk I/O!
+                assert wire2[1]["content"][1]["type"] == "image_url"
         finally:
             plugin_main_mod.resolve_media_references = orig_resolve
             await plugin.terminate()
@@ -1180,7 +1206,7 @@ def test_webui_api_endpoints_and_settings_hot_reload():
             assert status["sessions"][0]["sid"] == "qq:dm:webui_1"
             assert len(status["recent_events"]) == 1
             assert status["recent_events"][0]["hit_rate"] == 85.0
-            assert len(status["health"]) == 4
+            assert len(status["health"]) == 5
             assert len(status["matched_models"]) == 2
             assert status["matched_models"][0]["model_name"] == "agy-cli/gemini-4-hydrogen"
             assert status["matched_models"][0]["matched"] is True
@@ -1555,6 +1581,7 @@ def test_hot_reload_with_provider_manager_bound_method_and_accelerator_proxy_cac
             client._build_client = lambda: _FakeAsyncAnthropic(
                 captured, "<msg><text>t1</text></msg>", 0
             )
+            await _init_client(client)
             req1 = LLMRequest(
                 messages=[
                     OpenAIMessage(role="system", content="Persona"),
@@ -1571,8 +1598,9 @@ def test_hot_reload_with_provider_manager_bound_method_and_accelerator_proxy_cac
             p2 = MagpieACPCachePlugin(ctx, {"section_thinking": {"thinking_effort": "low"}})
             await p2.initialize()
             try:
-                # 1. Stale Anthropic proxy was evicted from kira_accelerator._proxy_cache; unrelated kept
-                assert ("p_magpie", "m1") not in fake_accel._proxy_cache
+                # 1. v1.3.0 no longer reaches into accelerator's private proxy cache;
+                #    dynamic owner dispatch handles the old bound method directly.
+                assert ("p_magpie", "m1") in fake_accel._proxy_cache
                 assert ("other", "m2") in fake_accel._proxy_cache
 
                 # 2. EVEN calling the OLD client instance directly (bound to p1's wrapper!)
@@ -1580,6 +1608,7 @@ def test_hot_reload_with_provider_manager_bound_method_and_accelerator_proxy_cac
                 client._build_client = lambda: _FakeAsyncAnthropic(
                     captured, "<msg><text>t2</text></msg>", 42000
                 )
+                await _init_client(client)
                 req2 = LLMRequest(
                     messages=[
                         OpenAIMessage(role="system", content="Persona"),
@@ -1829,6 +1858,7 @@ def test_v123_alife_memory_reboot_ads_ksm_compact_and_no_delta_truncation():
             client._build_client = lambda: _FakeAsyncAnthropic(
                 captured, "<msg><text>reply 1</text></msg>", 0
             )
+            await _init_client(client)
             alife_block_1 = '{"m":{"facts":["user likes matcha"]}}'
             qq_env_1 = "[群动态·截至 07:45]\n· 用户A 拍了拍 你"
             user_text_1 = "[Dec 12 2026 07:45 Sat] [message_id: 101] | 早上好呀"

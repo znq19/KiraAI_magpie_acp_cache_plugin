@@ -20,6 +20,8 @@ fi
 fail=0
 echo "── 主套件（22+1）──"
 python3 tests/test_acp_cache.py || fail=1
+echo "── v3.5.2 预存客户端 / 生命周期 ──"
+python3 tests/test_v352_cached_client.py || fail=1
 echo "── 读侧（3.5.0 TokenUsage 端到端）──"
 python3 tests/test_stream_usage_read_35.py || fail=1
 [ "$fail" -eq 0 ] && echo "ALL PASSED" || echo "SOME FAILED"

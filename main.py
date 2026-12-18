@@ -13,6 +13,7 @@ import asyncio
 import copy
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,26 @@ from core.agent.message import provider_message_dict
 from core.chat.message_utils import KiraMessageBatchEvent
 from core.plugin import BasePlugin, PageMenu, PluginPage, Priority, logger, on, register
 from core.provider.llm_model import LLMRequest, LLMResponse
-from core.utils.media_refs import resolve_media_references
+
+try:
+    from core.provider import BaseModelClient as _BaseModelClient
+except Exception:  # pragma: no cover
+    _BaseModelClient = None
+
+#: v3.5.2+ resolves media references at the ProviderManager boundary.
+_FRAMEWORK_RESOLVES_MEDIA = bool(
+    _BaseModelClient is not None and hasattr(_BaseModelClient, "initialize")
+)
+
+async def resolve_media_references(messages):
+    """Legacy helper (pre-3.5.2 frameworks only).
+
+    Kept as a module-level indirection so old-version tests can still spy it;
+    the v3.5.2 hot path never calls it.
+    """
+    from core.utils.media_refs import resolve_media_references as _resolve
+
+    return await _resolve(messages)
 
 from .config_migrations import (
     MIGRATION_DELAY_S,
@@ -39,16 +59,59 @@ from .matcher import (
     resolve_target_effort,
     unwrap_client_model,
 )
-from .patches import CircuitBreaker, PatchRegistry, install_patch
+from .patches import CircuitBreaker, PatchRegistry, install_patch, is_own_wrapper
 from .stream_usage import stream_anthropic_with_merged_usage
 from .usage_shape import usage_values
 
 PLUGIN_ID = "kira_magpie_acp_cache"
-PLUGIN_VERSION = "1.2.4"
+PLUGIN_VERSION = "1.3.0"
 _CTX_ATTR = "_kira_magpie_acp_ctx"
 _ACTIVE_OWNER_ATTR = "__kira_magpie_acp_active__"
 _RELOAD_HANDOFF_TTL = 15.0
 _RELOAD_HANDOFF: tuple[float, ACPSessionLedger] | None = None
+_ACTIVE_PLUGIN: Any = None
+_INSTANCE_MARK = "__kira_magpie_acp_instance_wrapped__"
+
+
+def _unwrap_client(client: Any) -> Any:
+    """Follow proxy wrappers (e.g. kira_accelerator LLMClientProxy) to the real client."""
+    cur = client
+    for _ in range(5):
+        inner = getattr(cur, "_wrapped", None)
+        if inner is None or inner is cur:
+            break
+        cur = inner
+    return cur
+
+
+def _contains_our_wrapper(fn: Any, depth: int = 0, seen: set[int] | None = None) -> bool:
+    """Return True when this callable (or something it wraps) is our own wrapper."""
+    if fn is None or depth > 6:
+        return False
+    if seen is None:
+        seen = set()
+    if id(fn) in seen:
+        return False
+    seen.add(id(fn))
+    if is_own_wrapper(fn) or getattr(fn, "_kira_magpie_acp_instance_wrapper", False):
+        return True
+    func = getattr(fn, "__func__", None)
+    if func is not None and func is not fn and _contains_our_wrapper(func, depth + 1, seen):
+        return True
+    for attr in ("__wrapped__", "_kira_bridge_orig", "_xtf_rescue_original",
+                 "_kira_accel_original", "_accel_original"):
+        inner = getattr(fn, attr, None)
+        if inner is not None and inner is not fn and _contains_our_wrapper(inner, depth + 1, seen):
+            return True
+    closure = getattr(fn, "__closure__", None) or ()
+    for cell in closure:
+        try:
+            value = cell.cell_contents
+        except Exception:
+            continue
+        if callable(value) and _contains_our_wrapper(value, depth + 1, seen):
+            return True
+    return False
 
 
 def _current_task_id() -> int:
@@ -110,14 +173,26 @@ def _persisted_user_fingerprint(
     return message_fingerprint({"role": "user", "content": persisted_text})
 
 
+def _resolve_active_owner_for(client: Any) -> Any | None:
+    """Resolve the live plugin instance for a (possibly proxied) client."""
+    real = _unwrap_client(client)
+    owner = getattr(type(real), _ACTIVE_OWNER_ATTR, None)
+    if owner is not None and not getattr(owner, "_terminated", False):
+        return owner
+    owner = _ACTIVE_PLUGIN
+    if owner is not None and not getattr(owner, "_terminated", False):
+        return owner
+    return None
+
+
 def _resolve_active_owner(client_self: Any) -> Any | None:
     """Resolve the currently live plugin instance from the patched client class.
 
     Why this matters:
         KiraAI's ProviderManager.get_model_client() binds client.chat_stream and
         client.chat as instance attributes via _guard_model_call(), and plugins
-        such as kira_accelerator cache those client instances in _proxy_cache
-        across hot-reloads. Looking up the live owner on the client class ensures
+        such as kira_accelerator retain those client instances across hot-reloads.
+        Looking up the live owner on the client class ensures
         even cached bound methods seamlessly dispatch to the newly reloaded plugin
         instance instead of turning into dead passthroughs after a config save or
         in-process plugin update.
@@ -141,6 +216,9 @@ class MagpieACPCachePlugin(BasePlugin):
         self._session_memory_written_handler = None
         self._migration_task: asyncio.Task[Any] | None = None
         self._patched_classes: list[type] = []
+        self._anthropic_cls: type | None = None
+        self._openai_cls: type | None = None
+        self._instance_wrappers: list[dict[str, Any]] = []
         self._in_flight_calls: set[tuple[int, int]] = set()
 
     def _resolve_data_dir(self) -> Path | None:
@@ -190,7 +268,6 @@ class MagpieACPCachePlugin(BasePlugin):
             restored = self.ledger.summary()["active_sessions"]
 
         self._install_patches()
-        self._evict_stale_proxy_caches()
         self._subscribe_session_events()
 
         # Schedule strictly one-time config migrations outside initialize()
@@ -221,8 +298,10 @@ class MagpieACPCachePlugin(BasePlugin):
         )
 
     async def terminate(self) -> None:
-        global _RELOAD_HANDOFF
+        global _RELOAD_HANDOFF, _ACTIVE_PLUGIN
         self._terminated = True
+        if _ACTIVE_PLUGIN is self:
+            _ACTIVE_PLUGIN = None
         task = self._migration_task
         self._migration_task = None
         if task is not None and not task.done() and task is not asyncio.current_task():
@@ -239,6 +318,7 @@ class MagpieACPCachePlugin(BasePlugin):
                         pass
         self._patched_classes.clear()
         self.patches.uninstall_all()
+        self._restore_instance_wrappers()
         active = self.ledger.summary()["active_sessions"]
         has_state = (
             active > 0
@@ -379,13 +459,18 @@ class MagpieACPCachePlugin(BasePlugin):
     # ── Patch installation ───────────────────────────────────────────
 
     def _install_patches(self) -> None:
+        global _ACTIVE_PLUGIN
+        _ACTIVE_PLUGIN = self
         installed: list[str] = []
         self._patched_classes = []
+        self._anthropic_cls = None
+        self._openai_cls = None
         try:
             from core.provider.src.anthropic.model_clients import (
                 AnthropicCompatibleLLMClient,
             )
 
+            self._anthropic_cls = AnthropicCompatibleLLMClient
             setattr(AnthropicCompatibleLLMClient, _ACTIVE_OWNER_ATTR, self)
             self._patched_classes.append(AnthropicCompatibleLLMClient)
             self.patches.add(
@@ -413,6 +498,7 @@ class MagpieACPCachePlugin(BasePlugin):
         try:
             from core.provider.openai_compatible import OpenAICompatibleLLMClient
 
+            self._openai_cls = OpenAICompatibleLLMClient
             setattr(OpenAICompatibleLLMClient, _ACTIVE_OWNER_ATTR, self)
             self._patched_classes.append(OpenAICompatibleLLMClient)
             self.patches.add(
@@ -437,54 +523,176 @@ class MagpieACPCachePlugin(BasePlugin):
         except Exception as exc:
             logger.warning("[magpie-acp-cache] OpenAI client unavailable: %s", exc)
 
+        self._install_provider_entry_patch()
         logger.debug("[magpie-acp-cache] transport hooks installed: %s", installed)
 
-    def _evict_stale_proxy_caches(self) -> int:
-        """Refresh cached LLMClientProxy shells in kira_accelerator on reload/upgrade.
+    def _install_provider_entry_patch(self) -> None:
+        """Wrap ``ProviderManager.get_model_client`` to cover cached clients.
 
-        ProviderManager.get_model_client() binds client.chat_stream as an instance
-        attribute, and kira_accelerator caches those client shells in _proxy_cache.
-        Clearing matching entries here forces an immediate re-bind to our dynamic
-        wrapper (rescuing running processes upgraded from v1.0–v1.2.0 without a
-        full KiraAI restart) while leaving HTTP connection pools untouched.
+        v3.5.2 caches model clients and installs instance-level guards when they
+        are first created. A client created before this plugin was enabled keeps
+        a guard that captured the original class methods, so class-level patches
+        alone cannot reach it. Wrapping the public entry point lets us install
+        an outer wrapper (which still delegates through the existing guard) on
+        the cached instance the next time it is handed out.
         """
-        if not self._patched_classes:
-            return 0
-        accel = None
-        getter = getattr(self.ctx, "get_plugin_inst", None)
-        if callable(getter):
-            try:
-                accel = getter("kira_accelerator")
-            except Exception:
-                accel = None
-        if accel is None:
-            mgr = getattr(self.ctx, "plugin_mgr", None)
-            mgr_get = getattr(mgr, "get_plugin_inst", None) if mgr is not None else None
-            if callable(mgr_get):
-                try:
-                    accel = mgr_get("kira_accelerator")
-                except Exception:
-                    accel = None
-        cache = getattr(accel, "_proxy_cache", None) if accel is not None else None
-        if not isinstance(cache, dict) or not cache:
-            return 0
-        patched_tuple = tuple(self._patched_classes)
-        evicted = 0
-        for key in list(cache.keys()):
-            try:
-                proxy = cache.get(key)
-                wrapped = getattr(proxy, "_wrapped", proxy)
-                if isinstance(wrapped, patched_tuple):
-                    cache.pop(key, None)
-                    evicted += 1
-            except Exception:
-                continue
-        if evicted:
-            logger.info(
-                "[magpie-acp-cache] refreshed %d cached LLM proxy(s) in kira_accelerator",
-                evicted,
+        try:
+            from core.provider.provider_manager import ProviderManager
+        except Exception as exc:
+            logger.warning("[magpie-acp-cache] ProviderManager unavailable: %s", exc)
+            return
+        self.patches.add(
+            install_patch(
+                "provider.get_model_client",
+                ProviderManager,
+                "get_model_client",
+                self._make_provider_entry_factory,
+                owner_token=self,
             )
-        return evicted
+        )
+
+    def _make_provider_entry_factory(self, original, _breaker):
+        plugin = self
+
+        def wrapped_get_model_client(p_self, *args, **kwargs):
+            client = original(p_self, *args, **kwargs)
+            if client is None:
+                return client
+            active = _resolve_active_owner_for(client) or plugin
+            if active is not None and not getattr(active, "_terminated", False):
+                try:
+                    active._ensure_client_wrapped(client)
+                except Exception:
+                    logger.exception(
+                        "[magpie-acp-cache] instance wrapper install failed; passing through"
+                    )
+            return client
+
+        return wrapped_get_model_client
+
+    def _ensure_client_wrapped(self, client: Any) -> Any:
+        """Cover a pre-existing cached client that was created before this plugin.
+
+        The framework guard on such a client still points at the original class
+        methods. We install an outer wrapper that keeps calling the existing
+        guard (so lifecycle checks and boundary media resolution still run) and
+        dispatches through the dynamic active-owner lookup on every call.
+        """
+        if client is None or self._terminated:
+            return client
+        try:
+            real = _unwrap_client(client)
+            cur_stream = getattr(real, "chat_stream", None)
+            cur_chat = getattr(real, "chat", None)
+            if not callable(cur_stream) or not callable(cur_chat):
+                return client
+            if _contains_our_wrapper(cur_stream) and _contains_our_wrapper(cur_chat):
+                return client
+
+            kind = None
+            if self._anthropic_cls is not None and isinstance(real, self._anthropic_cls):
+                kind = "anthropic"
+            elif self._openai_cls is not None and isinstance(real, self._openai_cls):
+                kind = "openai"
+            if kind is None:
+                return client
+
+            records: dict[str, Any] = {}
+            if not _contains_our_wrapper(cur_stream):
+                breaker = self.patches.get_breaker(f"{kind}.chat_stream") or CircuitBreaker(
+                    f"{kind}.chat_stream"
+                )
+                factory = (
+                    self._make_anthropic_stream_factory
+                    if kind == "anthropic"
+                    else self._make_openai_stream_factory
+                )
+
+                def _stream_adapter(_client_self, req, _orig=cur_stream, **kw):
+                    return _orig(req, **kw)
+
+                wrapped_stream = factory(_stream_adapter, breaker)
+
+                async def inst_stream(request, _fn=wrapped_stream, _real=real, **kw):
+                    async for chunk in _fn(_real, request, **kw):
+                        yield chunk
+
+                setattr(inst_stream, "_kira_magpie_acp_instance_wrapper", True)
+                try:
+                    setattr(real, "chat_stream", inst_stream)
+                    records["stream"] = (inst_stream, cur_stream)
+                except Exception:
+                    logger.debug(
+                        "[magpie-acp-cache] could not wrap chat_stream on %s",
+                        type(real).__name__,
+                        exc_info=True,
+                    )
+
+            if not _contains_our_wrapper(cur_chat):
+                breaker = self.patches.get_breaker(f"{kind}.chat") or CircuitBreaker(
+                    f"{kind}.chat"
+                )
+                factory = (
+                    self._make_anthropic_chat_factory
+                    if kind == "anthropic"
+                    else self._make_openai_chat_factory
+                )
+
+                def _chat_adapter(_client_self, req, _orig=cur_chat, **kw):
+                    return _orig(req, **kw)
+
+                wrapped_chat = factory(_chat_adapter, breaker)
+
+                async def inst_chat(request, _fn=wrapped_chat, _real=real, **kw):
+                    return await _fn(_real, request, **kw)
+
+                setattr(inst_chat, "_kira_magpie_acp_instance_wrapper", True)
+                try:
+                    setattr(real, "chat", inst_chat)
+                    records["chat"] = (inst_chat, cur_chat)
+                except Exception:
+                    logger.debug(
+                        "[magpie-acp-cache] could not wrap chat on %s",
+                        type(real).__name__,
+                        exc_info=True,
+                    )
+
+            if records:
+                try:
+                    setattr(real, _INSTANCE_MARK, True)
+                except Exception:
+                    pass
+                self._instance_wrappers.append({"client": weakref.ref(real), **records})
+        except Exception:
+            logger.exception("[magpie-acp-cache] ensure_client_wrapped failed")
+        return client
+
+    def _restore_instance_wrappers(self) -> None:
+        """Restore instance wrappers we installed when they are still on top."""
+        for rec in self._instance_wrappers:
+            ref = rec.get("client")
+            client = ref() if ref is not None else None
+            if client is None:
+                continue
+            restored = False
+            for key, attr in (("stream", "chat_stream"), ("chat", "chat")):
+                item = rec.get(key)
+                if not item:
+                    continue
+                wrapper, original = item
+                try:
+                    if getattr(client, attr, None) is wrapper:
+                        setattr(client, attr, original)
+                        restored = True
+                except Exception:
+                    continue
+            if restored:
+                try:
+                    if getattr(client, _INSTANCE_MARK, None) is not None:
+                        delattr(client, _INSTANCE_MARK)
+                except Exception:
+                    pass
+        self._instance_wrappers.clear()
 
     # ── Ledger helpers ───────────────────────────────────────────────
 
@@ -506,13 +714,16 @@ class MagpieACPCachePlugin(BasePlugin):
         client: Any,
         request: LLMRequest,
     ) -> tuple[TurnPlan | None, list[dict[str, Any]]]:
-        """Prepare append-only wire_messages while avoiding redundant disk I/O on warm hits.
+        """Prepare append-only wire_messages.
 
-        On warm hits and continuations, older historical messages are already resolved
-        inside the ledger; only newly appended messages are passed through
-        resolve_media_references(), eliminating repeated disk reads and base64 encoding.
+        v3.5.2 resolves media references at the ProviderManager boundary before
+        the client is called, so managed requests arrive with prepared messages
+        and this plugin no longer imports media storage internals. Legacy
+        frameworks keep the local resolve fallback.
         """
         if not self.settings.enable_ledger or self._get_im_ctx(request) is None:
+            if _FRAMEWORK_RESOLVES_MEDIA:
+                return None, [provider_message_dict(m) for m in request.messages]
             resolved = await resolve_media_references(request.messages)
             return None, resolved
 
@@ -547,20 +758,21 @@ class MagpieACPCachePlugin(BasePlugin):
                 sid,
             )
 
-        if plan.mode == "cold_start":
-            resolved_wire = await resolve_media_references(plan.wire_messages)
-            plan.wire_messages = resolved_wire
-            if plan.seed_conv is not None:
-                conv_offset = len(resolved_wire) - len(plan.seed_conv)
-                plan.seed_conv = resolved_wire[conv_offset:]
-        elif plan.appended_conv:
-            # Resolve media ONLY for newly added turn/continuation messages (zero disk I/O for cached prefix!).
-            resolved_new = await resolve_media_references(plan.appended_conv)
-            for msg in resolved_new:
-                plan.extra_seen_fps.append(message_fingerprint(msg))
-            prefix_len = len(plan.wire_messages) - len(plan.appended_conv)
-            plan.wire_messages = plan.wire_messages[:prefix_len] + resolved_new
-            plan.appended_conv = resolved_new
+        if not _FRAMEWORK_RESOLVES_MEDIA:
+            if plan.mode == "cold_start":
+                resolved_wire = await resolve_media_references(plan.wire_messages)
+                plan.wire_messages = resolved_wire
+                if plan.seed_conv is not None:
+                    conv_offset = len(resolved_wire) - len(plan.seed_conv)
+                    plan.seed_conv = resolved_wire[conv_offset:]
+            elif plan.appended_conv:
+                # Resolve media ONLY for newly added turn/continuation messages.
+                resolved_new = await resolve_media_references(plan.appended_conv)
+                for msg in resolved_new:
+                    plan.extra_seen_fps.append(message_fingerprint(msg))
+                prefix_len = len(plan.wire_messages) - len(plan.appended_conv)
+                plan.wire_messages = plan.wire_messages[:prefix_len] + resolved_new
+                plan.appended_conv = resolved_new
 
         if self.settings.debug_log:
             logger.info(
@@ -671,13 +883,12 @@ class MagpieACPCachePlugin(BasePlugin):
                 plan, wire_messages = await self._prepare_wire_messages(
                     client_self, request
                 )
-                body = client_self._build_request_body(
-                    request, resolved_messages=wire_messages, stream=True, **kwargs
-                )
                 effort = resolve_target_effort(
                     self.settings, is_im=self._get_im_ctx(request) is not None
                 )
-                body = apply_anthropic_effort(body, effort)
+                wire_req = copy.copy(request)
+                wire_req.messages = wire_messages
+                call_kwargs = apply_anthropic_effort(dict(kwargs), effort)
             except Exception as exc:
                 breaker.record_failure(exc)
                 logger.warning(
@@ -694,26 +905,19 @@ class MagpieACPCachePlugin(BasePlugin):
             completed = False
 
             try:
-                if self.settings.fix_anthropic_stream_usage:
-                    # 两代都走本插件自己的合并实现：
-                    #   · 3.4 及以前：核心确实会丢 message_delta 里的 input/cache 用量；
-                    #   · 3.5.0 起：核心也修了，但两者的**请求构造不同**
-                    #     （核心走 copy(request)+回灌 extra_headers/extra_body/thinking，
-                    #      本插件走 _build_request_body 的整体 body）。
-                    #     为了不动线上请求体（缓存前缀），这里**保持一致**
-                    #     —— 只把产出的 usage 换成核心当前世代的形态。
-                    stream_iter = stream_anthropic_with_merged_usage(client_self, body)
+                if _FRAMEWORK_RESOLVES_MEDIA or not self.settings.fix_anthropic_stream_usage:
+                    # v3.5.2: core already merges message_start/message_delta usage and
+                    # the framework boundary prepared media messages; call through the
+                    # original method (class method inside the guard, or the guard itself
+                    # when this is an outer instance wrapper).
+                    stream_iter = original(client_self, wire_req, **call_kwargs)
                 else:
-                    wire_req = copy.copy(request)
-                    wire_req.messages = wire_messages
-                    extra_kw = dict(kwargs)
-                    if "extra_headers" in body:
-                        extra_kw["extra_headers"] = body["extra_headers"]
-                    if "extra_body" in body:
-                        extra_kw["extra_body"] = body["extra_body"]
-                        if effort and isinstance(body["extra_body"].get("thinking"), dict):
-                            extra_kw["thinking"] = body["extra_body"]["thinking"]
-                    stream_iter = original(client_self, wire_req, **extra_kw)
+                    # Legacy frameworks: keep the merged-usage parser.
+                    body = client_self._build_request_body(
+                        request, resolved_messages=wire_messages, stream=True, **kwargs
+                    )
+                    body = apply_anthropic_effort(body, effort)
+                    stream_iter = stream_anthropic_with_merged_usage(client_self, body)
 
                 async for chunk in stream_iter:
                     if chunk.delta_text:
@@ -809,13 +1013,12 @@ class MagpieACPCachePlugin(BasePlugin):
                 plan, wire_messages = await self._prepare_wire_messages(
                     client_self, request
                 )
-                body = client_self._build_request_body(
-                    request, resolved_messages=wire_messages, **kwargs
-                )
                 effort = resolve_target_effort(
                     self.settings, is_im=self._get_im_ctx(request) is not None
                 )
-                body = apply_anthropic_effort(body, effort)
+                wire_req = copy.copy(request)
+                wire_req.messages = wire_messages
+                call_kwargs = apply_anthropic_effort(dict(kwargs), effort)
             except Exception as exc:
                 breaker.record_failure(exc)
                 logger.warning(
@@ -824,24 +1027,9 @@ class MagpieACPCachePlugin(BasePlugin):
                 )
                 return await original(client_self, request, **kwargs)
 
-            from anthropic import AnthropicError
-            from core.provider import ProviderAPIError
-
             start_time = time.perf_counter()
             try:
-                async with client_self._build_client() as sdk_client:
-                    response = await sdk_client.messages.create(**body)
-            except AnthropicError as exc:
-                if plan is not None:
-                    self.ledger.abort(plan, exc)
-                self._record_request_event(
-                    client=client_self,
-                    plan=plan,
-                    effort=effort,
-                    wire_msgs=len(wire_messages),
-                    status="error",
-                )
-                raise ProviderAPIError(str(exc)) from exc
+                resp = await original(client_self, wire_req, **call_kwargs)
             except BaseException as exc:
                 if plan is not None:
                     self.ledger.abort(plan, exc)
@@ -855,7 +1043,11 @@ class MagpieACPCachePlugin(BasePlugin):
                 raise
 
             elapsed = round(time.perf_counter() - start_time, 2)
-            resp = client_self._parse_response(response.to_dict(), elapsed)
+            if not getattr(resp, "time_consumed", None):
+                try:
+                    resp.time_consumed = elapsed
+                except Exception:
+                    pass
             breaker.record_ok()
             self.ledger.record_usage(resp.input_tokens, resp.cached_tokens)
             if plan is not None:
